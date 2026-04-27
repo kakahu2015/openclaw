@@ -8,11 +8,6 @@ import {
   resolveBundledPluginSources,
 } from "../plugins/bundled-sources.js";
 import { enablePluginInConfig, type PluginEnableResult } from "../plugins/enable.js";
-import {
-  loadPluginInstallRecords,
-  recordPluginInstallInRecords,
-  writePersistedPluginInstallLedger,
-} from "../plugins/install-ledger-store.js";
 import { installPluginFromNpmSpec } from "../plugins/install.js";
 import { buildNpmResolutionInstallFields, recordPluginInstall } from "../plugins/installs.js";
 import type { PluginPackageInstall } from "../plugins/manifest.js";
@@ -121,6 +116,18 @@ function addPluginLoadPath(cfg: OpenClawConfig, pluginPath: string): OpenClawCon
   };
 }
 
+function pathsReferToSameDirectory(
+  left: string | null | undefined,
+  right: string | null | undefined,
+): boolean {
+  if (!left || !right) {
+    return false;
+  }
+  const realLeft = resolveRealDirectory(left);
+  const realRight = resolveRealDirectory(right);
+  return Boolean(realLeft && realRight && realLeft === realRight);
+}
+
 function formatPortableLocalPath(localPath: string, workspaceDir?: string): string | undefined {
   const bases = [workspaceDir, process.cwd()].filter((entry): entry is string => Boolean(entry));
   for (const base of bases) {
@@ -140,14 +147,6 @@ function formatPortableLocalPath(localPath: string, workspaceDir?: string): stri
   return undefined;
 }
 
-async function persistOnboardingPluginInstallRecord(params: {
-  cfg: OpenClawConfig;
-  install: Parameters<typeof recordPluginInstallInRecords>[1];
-}) {
-  const records = await loadPluginInstallRecords({ config: params.cfg });
-  await writePersistedPluginInstallLedger(recordPluginInstallInRecords(records, params.install));
-}
-
 async function recordLocalPluginInstall(params: {
   cfg: OpenClawConfig;
   entry: OnboardingPluginInstallEntry;
@@ -162,10 +161,6 @@ async function recordLocalPluginInstall(params: {
     ...(sourcePath ? { sourcePath } : {}),
     ...(params.npmSpec ? { spec: params.npmSpec } : {}),
   } as const;
-  await persistOnboardingPluginInstallRecord({
-    cfg: params.cfg,
-    install,
-  });
   return recordPluginInstall(params.cfg, install);
 }
 
@@ -439,6 +434,7 @@ export async function ensureOnboardingPluginInstalled(params: {
   prompter: WizardPrompter;
   runtime: RuntimeEnv;
   workspaceDir?: string;
+  promptInstall?: boolean;
 }): Promise<OnboardingPluginInstallResult> {
   const { entry, prompter, runtime, workspaceDir } = params;
   let next = params.cfg;
@@ -459,12 +455,15 @@ export async function ensureOnboardingPluginInstalled(params: {
     bundledLocalPath,
     hasNpmSpec: Boolean(npmSpec),
   });
-  const choice = await promptInstallChoice({
-    entry,
-    localPath,
-    defaultChoice,
-    prompter,
-  });
+  const choice =
+    params.promptInstall === false
+      ? defaultChoice
+      : await promptInstallChoice({
+          entry,
+          localPath,
+          defaultChoice,
+          prompter,
+        });
 
   if (choice === "skip") {
     return {
@@ -489,6 +488,14 @@ export async function ensureOnboardingPluginInstalled(params: {
         installed: false,
         pluginId: entry.pluginId,
         status: "failed",
+      };
+    }
+    if (pathsReferToSameDirectory(localPath, bundledLocalPath)) {
+      return {
+        cfg: enableResult.config,
+        installed: true,
+        pluginId: entry.pluginId,
+        status: "installed",
       };
     }
     next = addPluginLoadPath(enableResult.config, localPath);
@@ -570,10 +577,6 @@ export async function ensureOnboardingPluginInstalled(params: {
       version: result.version,
       ...buildNpmResolutionInstallFields(result.npmResolution),
     } as const;
-    await persistOnboardingPluginInstallRecord({
-      cfg: next,
-      install,
-    });
     next = recordPluginInstall(next, install);
     return {
       cfg: next,
@@ -610,6 +613,14 @@ export async function ensureOnboardingPluginInstalled(params: {
           installed: false,
           pluginId: entry.pluginId,
           status: "failed",
+        };
+      }
+      if (pathsReferToSameDirectory(localPath, bundledLocalPath)) {
+        return {
+          cfg: enableResult.config,
+          installed: true,
+          pluginId: entry.pluginId,
+          status: "installed",
         };
       }
       next = addPluginLoadPath(enableResult.config, localPath);
