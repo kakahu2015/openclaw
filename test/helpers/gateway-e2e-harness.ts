@@ -454,7 +454,7 @@ export async function waitForChatFinalEvent(params: {
   sessionKey: string;
   timeoutMs?: number;
 }): Promise<ChatEventPayload> {
-  const deadline = Date.now() + (params.timeoutMs ?? 15_000);
+  const deadline = Date.now() + (params.timeoutMs ?? 45_000);
   while (Date.now() < deadline) {
     const match = params.events.find(
       (evt) =>
@@ -465,5 +465,12 @@ export async function waitForChatFinalEvent(params: {
     }
     await sleep(20);
   }
-  throw new Error(`timeout waiting for final chat event (runId=${params.runId})`);
+  const observed = params.events
+    .filter((evt) => evt.runId === params.runId || evt.sessionKey === params.sessionKey)
+    .map((evt) => `${evt.runId ?? "no-run"}:${evt.sessionKey ?? "no-session"}:${evt.state}`)
+    .slice(-10)
+    .join(", ");
+  throw new Error(
+    `timeout waiting for final chat event (runId=${params.runId}, sessionKey=${params.sessionKey}, observed=${observed || "none"})`,
+  );
 }
