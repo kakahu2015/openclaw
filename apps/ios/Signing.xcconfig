@@ -3,18 +3,17 @@
 // Manual local overrides can go in LocalSigning.xcconfig (git-ignored).
 
 #include "Config/Version.xcconfig"
+OPENCLAW_CODE_SIGN_STYLE = Automatic
+OPENCLAW_DEVELOPMENT_TEAM = 5C6T6Y2Y22
 
-OPENCLAW_CODE_SIGN_STYLE = Manual
-OPENCLAW_DEVELOPMENT_TEAM = Y5PE65HELJ
+OPENCLAW_APP_BUNDLE_ID = org.kakahu.openclaw
+OPENCLAW_SHARE_BUNDLE_ID = org.kakahu.openclaw.share
+OPENCLAW_WATCH_APP_BUNDLE_ID = org.kakahu.openclaw.watchkitapp
+OPENCLAW_WATCH_EXTENSION_BUNDLE_ID = org.kakahu.openclaw.watchkitapp.extension
+OPENCLAW_ACTIVITY_WIDGET_BUNDLE_ID = org.kakahu.openclaw.activitywidget
 
-OPENCLAW_APP_BUNDLE_ID = ai.openclaw.client
-OPENCLAW_SHARE_BUNDLE_ID = ai.openclaw.client.share
-OPENCLAW_WATCH_APP_BUNDLE_ID = ai.openclaw.client.watchkitapp
-OPENCLAW_WATCH_EXTENSION_BUNDLE_ID = ai.openclaw.client.watchkitapp.extension
-OPENCLAW_ACTIVITY_WIDGET_BUNDLE_ID = ai.openclaw.client.activitywidget
-
-OPENCLAW_APP_PROFILE = ai.openclaw.client Development
-OPENCLAW_SHARE_PROFILE = ai.openclaw.client.share Development
+OPENCLAW_APP_PROFILE = org.kakahu.openclaw Development
+OPENCLAW_SHARE_PROFILE = org.kakahu.openclaw.share Development
 
 // Keep local includes after defaults: xcconfig is evaluated top-to-bottom,
 // so later assignments in local files override the defaults above.

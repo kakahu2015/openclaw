@@ -10,18 +10,22 @@ public struct OpenClawChatView: View {
         case onboarding
     }
 
-    @State private var viewModel: OpenClawChatViewModel
-    @State private var scrollerBottomID = UUID()
-    @State private var scrollPosition: UUID?
+    private let viewModel: OpenClawChatViewModel
     @State private var showSessions = false
     @State private var hasPerformedInitialScroll = false
+    @State private var isPerformingInitialScroll = false
     @State private var isPinnedToBottom = true
     @State private var lastUserMessageID: UUID?
+    @State private var pendingStreamingScrollTask: Task<Void, Never>?
+    @State private var cachedVisibleMessages: [OpenClawChatMessage] = []
     private let showsSessionSwitcher: Bool
     private let style: Style
     private let markdownVariant: ChatMarkdownVariant
     private let userAccent: Color?
     private let showsAssistantTrace: Bool
+    private enum ScrollTarget: Hashable {
+        case bottom
+    }
 
     private enum Layout {
         #if os(macOS)
@@ -45,6 +49,10 @@ public struct OpenClawChatView: View {
         #endif
     }
 
+    private enum Limits {
+        static let maxVisibleMessages = 50
+    }
+
     public init(
         viewModel: OpenClawChatViewModel,
         showsSessionSwitcher: Bool = false,
@@ -53,7 +61,7 @@ public struct OpenClawChatView: View {
         userAccent: Color? = nil,
         showsAssistantTrace: Bool = false)
     {
-        self._viewModel = State(initialValue: viewModel)
+        self.viewModel = viewModel
         self.showsSessionSwitcher = showsSessionSwitcher
         self.style = style
         self.markdownVariant = markdownVariant
@@ -82,42 +90,110 @@ public struct OpenClawChatView: View {
             .frame(maxHeight: .infinity, alignment: .top)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear { self.viewModel.load() }
+        .onAppear {
+            self.refreshVisibleMessagesCache()
+            self.viewModel.load()
+        }
         .sheet(isPresented: self.$showSessions) {
             if self.showsSessionSwitcher {
                 ChatSessionsSheet(viewModel: self.viewModel)
+            } else {
+                EmptyView()
             }
         }
     }
 
     private var messageList: some View {
         ZStack {
-            ScrollView {
-                LazyVStack(spacing: Layout.messageSpacing) {
-                    self.messageListRows
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: Layout.messageSpacing) {
+                        self.messageListRows
+                        Color.clear
+                            .frame(height: 1)
+                            .id(ScrollTarget.bottom)
+                    }
+                    .padding(.top, Layout.messageListPaddingTop)
+                    .padding(.horizontal, Layout.messageListPaddingHorizontal)
+                }
+                #if !os(macOS)
+                .scrollDismissesKeyboard(.interactively)
+                #endif
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 8).onChanged { value in
+                        if value.translation.height > 0 {
+                            self.isPinnedToBottom = false
+                        }
+                    })
+                .onAppear {
+                    if self.hasPerformedInitialScroll {
+                        self.scrollToBottom(with: proxy, animated: false)
+                    } else {
+                        self.performInitialScrollIfNeeded(with: proxy)
+                    }
+                }
+                .onChange(of: self.viewModel.isLoading) { _, isLoading in
+                    guard !isLoading else { return }
+                    self.performInitialScrollIfNeeded(with: proxy)
+                }
+                .onChange(of: self.viewModel.sessionKey) { _, _ in
+                    self.hasPerformedInitialScroll = false
+                    self.isPinnedToBottom = true
+                    self.lastUserMessageID = nil
+                    self.cachedVisibleMessages = []
+                }
+                .onChange(of: self.viewModel.messages) { _, _ in
+                    self.refreshVisibleMessagesCache()
+                    self.performInitialScrollIfNeeded(with: proxy)
+                }
+                .onChange(of: self.viewModel.isSending) { _, isSending in
+                    guard isSending, self.hasPerformedInitialScroll else { return }
+                    self.isPinnedToBottom = true
+                    self.scrollToBottom(with: proxy)
+                }
+                .onChange(of: self.viewModel.messages.count) { _, _ in
+                    guard self.hasPerformedInitialScroll else { return }
+                    if let lastMessage = self.viewModel.messages.last,
+                       lastMessage.role.lowercased() == "user",
+                       lastMessage.id != self.lastUserMessageID {
+                        self.lastUserMessageID = lastMessage.id
+                        self.isPinnedToBottom = true
+                        self.scrollToBottom(with: proxy)
+                        return
+                    }
 
-                    Color.clear
-                    #if os(macOS)
-                        .frame(height: Layout.messageListPaddingBottom)
-                    #else
-                        .frame(height: Layout.messageListPaddingBottom + 1)
-                    #endif
-                        .id(self.scrollerBottomID)
+                    guard self.isPinnedToBottom else { return }
+                    self.scrollToBottom(with: proxy)
                 }
-                // Use scroll targets for stable auto-scroll without ScrollViewReader relayout glitches.
-                .scrollTargetLayout()
-                .padding(.top, Layout.messageListPaddingTop)
-                .padding(.horizontal, Layout.messageListPaddingHorizontal)
+                .onChange(of: self.viewModel.pendingRunCount) { _, _ in
+                    guard self.hasPerformedInitialScroll, self.isPinnedToBottom else { return }
+                    self.scrollToBottom(with: proxy)
+                }
+                #if !os(macOS)
+                .onChange(of: self.viewModel.pendingToolCalls) { _, _ in
+                    guard self.hasPerformedInitialScroll, self.isPinnedToBottom else { return }
+                    self.scrollToBottom(with: proxy)
+                }
+                #endif
+                .onChange(of: self.viewModel.streamingAssistantText) { _, _ in
+                    self.scheduleStreamingScroll(with: proxy)
+                }
+                #if !os(macOS)
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                    self.stabilizeScrollForKeyboardTransition(proxy: proxy)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { _ in
+                    self.stabilizeScrollForKeyboardTransition(proxy: proxy)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                    self.stabilizeScrollForKeyboardTransition(proxy: proxy)
+                }
+                #endif
+                .onDisappear {
+                    self.pendingStreamingScrollTask?.cancel()
+                    self.pendingStreamingScrollTask = nil
+                }
             }
-            #if !os(macOS)
-            .scrollDismissesKeyboard(.interactively)
-            #endif
-            // Keep the scroll pinned to the bottom for new messages.
-                .scrollPosition(id: self.$scrollPosition, anchor: .bottom)
-                .onChange(of: self.scrollPosition) { _, position in
-                    guard let position else { return }
-                    self.isPinnedToBottom = position == self.scrollerBottomID
-                }
 
             if self.viewModel.isLoading {
                 ProgressView()
@@ -134,72 +210,25 @@ public struct OpenClawChatView: View {
             TapGesture().onEnded {
                 self.dismissKeyboardIfNeeded()
             })
-        .onChange(of: self.viewModel.isLoading) { _, isLoading in
-            guard !isLoading, !self.hasPerformedInitialScroll else { return }
-            self.scrollPosition = self.scrollerBottomID
-            self.hasPerformedInitialScroll = true
-            self.isPinnedToBottom = true
-        }
-        .onChange(of: self.viewModel.sessionKey) { _, _ in
-            self.hasPerformedInitialScroll = false
-            self.isPinnedToBottom = true
-        }
-        .onChange(of: self.viewModel.isSending) { _, isSending in
-            // Scroll to bottom when user sends a message, even if scrolled up.
-            guard isSending, self.hasPerformedInitialScroll else { return }
-            self.isPinnedToBottom = true
-            withAnimation(.snappy(duration: 0.22)) {
-                self.scrollPosition = self.scrollerBottomID
-            }
-        }
-        .onChange(of: self.viewModel.messages.count) { _, _ in
-            guard self.hasPerformedInitialScroll else { return }
-            if let lastMessage = self.viewModel.messages.last,
-               lastMessage.role.lowercased() == "user",
-               lastMessage.id != self.lastUserMessageID
-            {
-                self.lastUserMessageID = lastMessage.id
-                self.isPinnedToBottom = true
-                withAnimation(.snappy(duration: 0.22)) {
-                    self.scrollPosition = self.scrollerBottomID
-                }
-                return
-            }
-
-            guard self.isPinnedToBottom else { return }
-            withAnimation(.snappy(duration: 0.22)) {
-                self.scrollPosition = self.scrollerBottomID
-            }
-        }
-        .onChange(of: self.viewModel.pendingRunCount) { _, _ in
-            guard self.hasPerformedInitialScroll, self.isPinnedToBottom else { return }
-            withAnimation(.snappy(duration: 0.22)) {
-                self.scrollPosition = self.scrollerBottomID
-            }
-        }
-        .onChange(of: self.viewModel.streamingAssistantText) { _, _ in
-            guard self.hasPerformedInitialScroll, self.isPinnedToBottom else { return }
-            withAnimation(.snappy(duration: 0.22)) {
-                self.scrollPosition = self.scrollerBottomID
-            }
-        }
     }
 
     @ViewBuilder
     private var messageListRows: some View {
-        ForEach(self.visibleMessages) { msg in
-            ChatMessageBubble(
-                message: msg,
-                style: self.style,
-                markdownVariant: self.markdownVariant,
-                userAccent: self.userAccent,
-                showsAssistantTrace: self.showsAssistantTrace)
-                .frame(
-                    maxWidth: .infinity,
-                    alignment: msg.role.lowercased() == "user" ? .trailing : .leading)
-        }
+        ChatMessageListRows(
+            messages: self.visibleMessages,
+            style: self.style,
+            markdownVariant: self.markdownVariant,
+            userAccent: self.userAccent,
+            showsAssistantTrace: self.showsAssistantTrace,
+            requestToolResultDetail: { toolCallId in
+                await self.viewModel.requestToolResultDetail(toolCallId: toolCallId)
+            })
 
-        if self.viewModel.pendingRunCount > 0 {
+        if !self.viewModel.pendingToolCalls.isEmpty {
+            ChatPendingToolsBubble(toolCalls: self.viewModel.pendingToolCalls)
+                .equatable()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else if self.viewModel.pendingRunCount > 0 {
             HStack {
                 ChatTypingIndicatorBubble(style: self.style)
                     .equatable()
@@ -207,33 +236,97 @@ public struct OpenClawChatView: View {
             }
         }
 
-        if !self.viewModel.pendingToolCalls.isEmpty {
-            ChatPendingToolsBubble(toolCalls: self.viewModel.pendingToolCalls)
-                .equatable()
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-
         if let text = self.viewModel.streamingAssistantText,
-           AssistantTextParser.hasVisibleContent(in: text, includeThinking: self.showsAssistantTrace)
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
             ChatStreamingAssistantBubble(
-                text: text,
-                markdownVariant: self.markdownVariant,
-                showsAssistantTrace: self.showsAssistantTrace)
+                text: text)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private var visibleMessages: [OpenClawChatMessage] {
+        self.cachedVisibleMessages
+    }
+
+    private func refreshVisibleMessagesCache() {
+        self.cachedVisibleMessages = self.buildVisibleMessages(from: self.viewModel.messages)
+    }
+
+    private func buildVisibleMessages(from messages: [OpenClawChatMessage]) -> [OpenClawChatMessage] {
         let base: [OpenClawChatMessage]
         if self.style == .onboarding {
-            guard let first = self.viewModel.messages.first else { return [] }
-            base = first.role.lowercased() == "user" ? Array(self.viewModel.messages.dropFirst()) : self.viewModel
-                .messages
+            guard let first = messages.first else { return [] }
+            base = first.role.lowercased() == "user" ? Array(messages.dropFirst()) : messages
         } else {
-            base = self.viewModel.messages
+            base = messages
         }
-        return self.mergeToolResults(in: base).filter(self.shouldDisplayMessage(_:))
+        let filtered = self.mergeToolResults(in: base).filter(self.shouldDisplayMessage(_:))
+        if filtered.count <= Limits.maxVisibleMessages {
+            return filtered
+        }
+        return Array(filtered.suffix(Limits.maxVisibleMessages))
+    }
+
+    #if !os(macOS)
+    private func stabilizeScrollForKeyboardTransition(proxy: ScrollViewProxy) {
+        guard self.hasPerformedInitialScroll else { return }
+        guard self.isPinnedToBottom else { return }
+        self.scrollToBottom(with: proxy, animated: false)
+        DispatchQueue.main.async {
+            self.scrollToBottom(with: proxy, animated: false)
+        }
+    }
+    #endif
+
+    private func scrollToBottom(with proxy: ScrollViewProxy, animated: Bool = true) {
+        let action = {
+            proxy.scrollTo(ScrollTarget.bottom, anchor: .bottom)
+        }
+        if animated {
+            withAnimation(.snappy(duration: 0.22)) {
+                action()
+            }
+        } else {
+            withTransaction(Transaction(animation: nil)) {
+                action()
+            }
+        }
+    }
+
+    private func scheduleStreamingScroll(with proxy: ScrollViewProxy) {
+        self.pendingStreamingScrollTask?.cancel()
+        self.pendingStreamingScrollTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            guard self.hasPerformedInitialScroll, self.isPinnedToBottom else { return }
+            self.scrollToBottom(with: proxy, animated: false)
+        }
+    }
+
+    private func performInitialScrollIfNeeded(with proxy: ScrollViewProxy) {
+        guard !self.hasPerformedInitialScroll, !self.isPerformingInitialScroll else { return }
+        guard !self.viewModel.isLoading else { return }
+        guard !self.visibleMessages.isEmpty
+            || self.viewModel.pendingRunCount > 0
+            || (self.viewModel.streamingAssistantText.map {
+                AssistantTextParser.hasVisibleContent(in: $0, includeThinking: self.showsAssistantTrace)
+            } ?? false)
+        else {
+            return
+        }
+
+        self.isPerformingInitialScroll = true
+        self.isPinnedToBottom = true
+        Task { @MainActor in
+            self.scrollToBottom(with: proxy, animated: false)
+            await Task.yield()
+            self.scrollToBottom(with: proxy, animated: false)
+            await Task.yield()
+            self.scrollToBottom(with: proxy, animated: false)
+            self.hasPerformedInitialScroll = true
+            self.isPerformingInitialScroll = false
+        }
     }
 
     @ViewBuilder
@@ -302,9 +395,6 @@ public struct OpenClawChatView: View {
         if self.viewModel.pendingRunCount > 0 {
             return true
         }
-        if !self.viewModel.pendingToolCalls.isEmpty {
-            return true
-        }
         return false
     }
 
@@ -313,8 +403,7 @@ public struct OpenClawChatView: View {
             !(self.viewModel.streamingAssistantText.map {
                 AssistantTextParser.hasVisibleContent(in: $0, includeThinking: self.showsAssistantTrace)
             } ?? false) &&
-            self.viewModel.pendingRunCount == 0 &&
-            self.viewModel.pendingToolCalls.isEmpty
+            self.viewModel.pendingRunCount == 0
     }
 
     private var emptyStateTitle: String {
@@ -405,6 +494,16 @@ public struct OpenClawChatView: View {
         if self.hasInlineAttachments(in: message) {
             return true
         }
+        if !self.toolCalls(in: message).isEmpty {
+            return true
+        }
+        let inlineToolResults = self.inlineToolResults(in: message)
+        if !inlineToolResults.isEmpty {
+            return true
+        }
+        if self.isToolResultMessage(message) {
+            return true
+        }
 
         let primaryText = self.primaryText(in: message)
         if !primaryText.isEmpty {
@@ -420,11 +519,7 @@ public struct OpenClawChatView: View {
             return false
         }
 
-        if self.isToolResultMessage(message) {
-            return !primaryText.isEmpty
-        }
-
-        return !self.toolCalls(in: message).isEmpty || !self.inlineToolResults(in: message).isEmpty
+        return false
     }
 
     private func primaryText(in message: OpenClawChatMessage) -> String {
@@ -489,6 +584,30 @@ public struct OpenClawChatView: View {
             from: nil,
             for: nil)
         #endif
+    }
+}
+
+private struct ChatMessageListRows: View {
+    let messages: [OpenClawChatMessage]
+    let style: OpenClawChatView.Style
+    let markdownVariant: ChatMarkdownVariant
+    let userAccent: Color?
+    let showsAssistantTrace: Bool
+    let requestToolResultDetail: @MainActor @Sendable (String) async -> String?
+
+    var body: some View {
+        ForEach(self.messages) { msg in
+            ChatMessageBubble(
+                message: msg,
+                style: self.style,
+                markdownVariant: self.markdownVariant,
+                userAccent: self.userAccent,
+                showsAssistantTrace: self.showsAssistantTrace,
+                requestToolResultDetail: self.requestToolResultDetail)
+                .frame(
+                    maxWidth: .infinity,
+                    alignment: msg.role.lowercased() == "user" ? .trailing : .leading)
+        }
     }
 }
 

@@ -1,6 +1,7 @@
+import OpenClawKit
+import OpenClawChatUI
 import Network
 import Observation
-import OpenClawKit
 import os
 import SwiftUI
 import UIKit
@@ -21,7 +22,6 @@ struct SettingsTab: View {
     @AppStorage("node.instanceId") private var instanceId: String = UUID().uuidString
     @AppStorage("voiceWake.enabled") private var voiceWakeEnabled: Bool = false
     @AppStorage("talk.enabled") private var talkEnabled: Bool = false
-    @AppStorage(TalkSpeechLocale.storageKey) private var talkSpeechLocale: String = TalkSpeechLocale.automaticID
     @AppStorage("talk.button.enabled") private var talkButtonEnabled: Bool = true
     @AppStorage("talk.background.enabled") private var talkBackgroundEnabled: Bool = false
     @AppStorage("camera.enabled") private var cameraEnabled: Bool = true
@@ -36,6 +36,8 @@ struct SettingsTab: View {
     @AppStorage("gateway.manual.tls") private var manualGatewayTLS: Bool = true
     @AppStorage("gateway.discovery.debugLogs") private var discoveryDebugLogsEnabled: Bool = false
     @AppStorage("canvas.debugStatusEnabled") private var canvasDebugStatusEnabled: Bool = false
+    @AppStorage(OpenClawChatViewModel.retainedMessagesLimitStorageKey)
+    private var retainedMessagesLimit: Int = OpenClawChatViewModel.defaultMaxRetainedMessages
 
     // Onboarding control (RootCanvas listens to onboarding.requestID and force-opens the wizard).
     @AppStorage("onboarding.requestID") private var onboardingRequestID: Int = 0
@@ -136,7 +138,7 @@ struct SettingsTab: View {
                                 .foregroundStyle(.secondary)
                         }
 
-                        if self.appModel.gatewayServerName == nil {
+                        if !self.isGatewayConnected {
                             LabeledContent("Discovery", value: self.gatewayController.discoveryStatusText)
                         }
                         LabeledContent("Status", value: self.appModel.gatewayDisplayStatusText)
@@ -227,6 +229,7 @@ struct SettingsTab: View {
                             Toggle("Debug Canvas Status", isOn: self.$canvasDebugStatusEnabled)
 
                             TextField("Gateway Auth Token", text: self.$gatewayToken)
+                         
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
 
@@ -247,7 +250,8 @@ struct SettingsTab: View {
                                     .padding(10)
                                     .background(
                                         .thinMaterial,
-                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
                             }
                         }
                     } label: {
@@ -264,149 +268,158 @@ struct SettingsTab: View {
                     }
                 }
 
-                Section("Device") {
-                    DisclosureGroup("Features") {
-                        self.featureToggle(
-                            "Voice Wake",
-                            isOn: self.$voiceWakeEnabled,
-                            help: "Enables wake-word activation to start a hands-free session.")
-                        { newValue in
+                Section("Chat") {
+                    Stepper(
+                        value: self.retainedMessagesLimitBinding,
+                        in: Self.retainedMessagesLimitRange) {
+                        Text("Keep last \(self.retainedMessagesLimit) messages")
+                    }
+                    Text("The client will trim older history so only the newest chat context remains.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                // Temporarily hidden until device features are implemented end-to-end.
+                #if false
+                Section("Features") {
+                    self.featureToggle(
+                        "Voice Wake",
+                        isOn: self.$voiceWakeEnabled,
+                        help: "Enables wake-word activation to start a hands-free session.") { newValue in
                             self.appModel.setVoiceWakeEnabled(newValue)
                         }
-                        self.featureToggle(
-                            "Talk Mode",
-                            isOn: self.$talkEnabled,
-                            help: "Enables voice conversation mode with your connected OpenClaw agent.")
-                        { newValue in
+                    self.featureToggle(
+                        "Talk Mode",
+                        isOn: self.$talkEnabled,
+                        help: "Enables voice conversation mode with your connected OpenClaw agent.") { newValue in
                             self.appModel.setTalkEnabled(newValue)
                         }
-                        Picker("Speech Language", selection: self.$talkSpeechLocale) {
-                            ForEach(TalkSpeechLocale.supportedOptions()) { option in
-                                Text(option.label).tag(option.id)
-                            }
-                        }
-                        self.featureToggle(
-                            "Background Listening",
-                            isOn: self.$talkBackgroundEnabled,
-                            help: "Keeps listening while the app is backgrounded. Uses more battery.")
+                    self.featureToggle(
+                        "Background Listening",
+                        isOn: self.$talkBackgroundEnabled,
+                        help: "Keeps listening while the app is backgrounded. Uses more battery.")
 
-                        NavigationLink {
-                            VoiceWakeWordsSettingsView()
+                    NavigationLink {
+                        VoiceWakeWordsSettingsView()
+                    } label: {
+                        LabeledContent(
+                            "Wake Words",
+                            value: VoiceWakePreferences.displayString(for: self.voiceWake.triggerWords))
+                    }
+
+                    self.featureToggle(
+                        "Allow Camera",
+                        isOn: self.$cameraEnabled,
+                        help: "Allows the gateway to request photos or short video clips "
+                            + "while OpenClaw is foregrounded."
+                    )
+
+                    HStack(spacing: 8) {
+                        Text("Location Access")
+                        Spacer()
+                        Button {
+                            self.activeFeatureHelp = FeatureHelp(
+                                title: "Location Access",
+                                message: "Controls location permissions for OpenClaw. "
+                                    + "Off disables location tools, While Using enables "
+                                    + "foreground location, and Always enables "
+                                    + "background location."
+                            )
                         } label: {
-                            LabeledContent(
-                                "Wake Words",
-                                value: VoiceWakePreferences.displayString(for: self.voiceWake.triggerWords))
+                            Image(systemName: "info.circle")
+                                .foregroundStyle(.secondary)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Location Access info")
+                    }
+                    Picker("Location Access", selection: self.$locationEnabledModeRaw) {
+                        Text("Off").tag(OpenClawLocationMode.off.rawValue)
+                        Text("While Using").tag(OpenClawLocationMode.whileUsing.rawValue)
+                        Text("Always").tag(OpenClawLocationMode.always.rawValue)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
 
+                    self.featureToggle(
+                        "Prevent Sleep",
+                        isOn: self.$preventSleep,
+                        help: "Keeps the screen awake while OpenClaw is open.")
+
+                    DisclosureGroup("Advanced") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Talk Voice (Gateway)")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            LabeledContent("Provider", value: "ElevenLabs")
+                            LabeledContent(
+                                "API Key",
+                                value: self.appModel.talkMode.gatewayTalkConfigLoaded
+                                    ? (
+                                        self.appModel.talkMode.gatewayTalkApiKeyConfigured
+                                            ? "Configured"
+                                            : "Not configured"
+                                    )
+                                    : "Not loaded")
+                            LabeledContent(
+                                "Default Model",
+                                value: self.appModel.talkMode.gatewayTalkDefaultModelId ?? "eleven_v3 (fallback)")
+                            LabeledContent(
+                                "Default Voice",
+                                value: self.appModel.talkMode.gatewayTalkDefaultVoiceId ?? "auto (first available)")
+                            Text("Configured on gateway via talk.apiKey, talk.modelId, and talk.voiceId.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
                         self.featureToggle(
-                            "Allow Camera",
-                            isOn: self.$cameraEnabled,
-                            help: "Allows the gateway to request photos or short video clips "
-                                + "while OpenClaw is foregrounded.")
-
+                            "Show Talk Control",
+                            isOn: self.$talkButtonEnabled,
+                            help: "Shows the Talk control in the main toolbar.")
+                        TextField("Default Share Instruction", text: self.$defaultShareInstruction, axis: .vertical)
+                            .lineLimit(2 ... 6)
+                            .textInputAutocapitalization(.sentences)
                         HStack(spacing: 8) {
-                            Text("Location Access")
+                            Text("Default Share Instruction")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                             Spacer()
                             Button {
                                 self.activeFeatureHelp = FeatureHelp(
-                                    title: "Location Access",
-                                    message: "Controls location permissions for OpenClaw. "
-                                        + "Off disables location tools, While Using enables "
-                                        + "foreground location, and Always enables "
-                                        + "background location.")
+                                    title: "Default Share Instruction",
+                                    message: "Appends this instruction when sharing content "
+                                        + "into OpenClaw from iOS."
+                                )
                             } label: {
                                 Image(systemName: "info.circle")
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Location Access info")
+                            .accessibilityLabel("Default Share Instruction info")
                         }
-                        Picker("Location Access", selection: self.$locationEnabledModeRaw) {
-                            Text("Off").tag(OpenClawLocationMode.off.rawValue)
-                            Text("While Using").tag(OpenClawLocationMode.whileUsing.rawValue)
-                            Text("Always").tag(OpenClawLocationMode.always.rawValue)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
 
-                        self.featureToggle(
-                            "Prevent Sleep",
-                            isOn: self.$preventSleep,
-                            help: "Keeps the screen awake while OpenClaw is open.")
-
-                        DisclosureGroup("Advanced") {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("Talk Voice (Gateway)")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                LabeledContent("Provider", value: "ElevenLabs")
-                                LabeledContent(
-                                    "API Key",
-                                    value: self.appModel.talkMode.gatewayTalkConfigLoaded
-                                        ? (
-                                            self.appModel.talkMode.gatewayTalkApiKeyConfigured
-                                                ? "Configured"
-                                                : "Not configured")
-                                        : "Not loaded")
-                                LabeledContent(
-                                    "Default Model",
-                                    value: self.appModel.talkMode.gatewayTalkDefaultModelId ?? "eleven_v3 (fallback)")
-                                LabeledContent(
-                                    "Default Voice",
-                                    value: self.appModel.talkMode.gatewayTalkDefaultVoiceId ?? "auto (first available)")
-                                Text("Configured on gateway via talk.apiKey, talk.modelId, and talk.voiceId.")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button {
+                                Task { await self.appModel.runSharePipelineSelfTest() }
+                            } label: {
+                                Label("Run Share Self-Test", systemImage: "checkmark.seal")
                             }
-                            self.featureToggle(
-                                "Show Talk Control",
-                                isOn: self.$talkButtonEnabled,
-                                help: "Shows the Talk control in the main toolbar.")
-                            TextField("Default Share Instruction", text: self.$defaultShareInstruction, axis: .vertical)
-                                .lineLimit(2...6)
-                                .textInputAutocapitalization(.sentences)
-                            HStack(spacing: 8) {
-                                Text("Default Share Instruction")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button {
-                                    self.activeFeatureHelp = FeatureHelp(
-                                        title: "Default Share Instruction",
-                                        message: "Appends this instruction when sharing content "
-                                            + "into OpenClaw from iOS.")
-                                } label: {
-                                    Image(systemName: "info.circle")
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Default Share Instruction info")
-                            }
-
-                            VStack(alignment: .leading, spacing: 8) {
-                                Button {
-                                    Task { await self.appModel.runSharePipelineSelfTest() }
-                                } label: {
-                                    Label("Run Share Self-Test", systemImage: "checkmark.seal")
-                                }
-                                Text(self.appModel.lastShareEventText)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
+                            Text(self.appModel.lastShareEventText)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
                     }
+                }
+                #endif
 
-                    DisclosureGroup("Device Info") {
-                        TextField("Name", text: self.$displayName)
-                        Text(self.instanceId)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        LabeledContent("Device", value: DeviceInfoHelper.deviceFamily())
-                        LabeledContent("Platform", value: DeviceInfoHelper.platformStringForDisplay())
-                        LabeledContent("OpenClaw", value: DeviceInfoHelper.openClawVersionString())
-                    }
+                Section("Device Info") {
+                    TextField("Name", text: self.$displayName)
+                    Text(self.instanceId)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    LabeledContent("Device", value: DeviceInfoHelper.deviceFamily())
+                    LabeledContent("Platform", value: DeviceInfoHelper.platformStringForDisplay())
+                    LabeledContent("KeyClaw", value: DeviceInfoHelper.openClawVersionString())
                 }
             }
             .navigationTitle("Settings")
@@ -438,7 +451,8 @@ struct SettingsTab: View {
             } message: {
                 Text(
                     "This will disconnect, clear saved gateway connection + credentials, "
-                        + "and reopen the onboarding wizard.")
+                        + "and reopen the onboarding wizard."
+                )
             }
             .alert(item: self.$activeFeatureHelp) { help in
                 Alert(
@@ -497,7 +511,8 @@ struct SettingsTab: View {
             .onChange(of: self.manualGatewayPort) { _, _ in
                 self.syncManualPortText()
             }
-            .onChange(of: self.appModel.gatewayServerName) { _, newValue in
+            .onChange(of: self.appModel.gatewayConnectionRevision) { _, _ in
+                let newValue = self.appModel.gatewayServerName
                 if newValue != nil {
                     self.setupCode = ""
                     self.setupStatusText = nil
@@ -605,15 +620,25 @@ struct SettingsTab: View {
         }
     }
 
+    private var retainedMessagesLimitBinding: Binding<Int> {
+        Binding(
+            get: { self.retainedMessagesLimit },
+            set: { newValue in
+                self.retainedMessagesLimit = OpenClawChatViewModel.normalizeRetainedMessagesLimit(newValue)
+            })
+    }
+
+    private static var retainedMessagesLimitRange: ClosedRange<Int> {
+        OpenClawChatViewModel.minimumRetainedMessages...OpenClawChatViewModel.defaultMaxRetainedMessages
+    }
+
     private enum GatewayListMode: Equatable {
         case all
         case availableOnly
     }
 
     private var isGatewayConnected: Bool {
-        let status = self.appModel.gatewayStatusText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if status.contains("connected") { return true }
-        return self.appModel.gatewayServerName != nil && !status.contains("offline")
+        self.appModel.isGatewayConnected
     }
 
     private var gatewaySummaryText: String {
@@ -631,8 +656,8 @@ struct SettingsTab: View {
         _ title: String,
         isOn: Binding<Bool>,
         help: String,
-        onChange: ((Bool) -> Void)? = nil) -> some View
-    {
+        onChange: ((Bool) -> Void)? = nil
+    ) -> some View {
         HStack(spacing: 8) {
             Toggle(title, isOn: isOn)
             Button {
@@ -750,7 +775,8 @@ struct SettingsTab: View {
         let hasPassword = !self.gatewayPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         GatewayDiagnostics.log(
             "setup code applied host=\(host) port=\(resolvedPort ?? -1) "
-                + "tls=\(self.manualGatewayTLS) token=\(hasToken) password=\(hasPassword)")
+                + "tls=\(self.manualGatewayTLS) token=\(hasToken) password=\(hasPassword)"
+        )
         guard let port = resolvedPort else {
             self.setupStatusText = "Failed: invalid port"
             return
@@ -853,7 +879,7 @@ struct SettingsTab: View {
         }
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if self.manualGatewayTLS, trimmed.lowercased().hasSuffix(".ts.net") {
+        if self.manualGatewayTLS && trimmed.lowercased().hasSuffix(".ts.net") {
             return 443
         }
         return 18789
@@ -863,7 +889,7 @@ struct SettingsTab: View {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
-        if Self.isTailnetHostOrIP(trimmed), !Self.hasTailnetIPv4() {
+        if Self.isTailnetHostOrIP(trimmed) && !Self.hasTailnetIPv4() {
             let msg = "Tailscale is off on this iPhone. Turn it on, then try again."
             self.setupStatusText = msg
             GatewayDiagnostics.log("preflight fail: tailnet missing host=\(trimmed)")
@@ -1090,5 +1116,4 @@ struct SettingsTab: View {
         return lines
     }
 }
-
 // swiftlint:enable type_body_length

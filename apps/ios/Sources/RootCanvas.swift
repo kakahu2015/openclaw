@@ -1,6 +1,6 @@
-import OpenClawProtocol
 import SwiftUI
 import UIKit
+import OpenClawProtocol
 
 struct RootCanvas: View {
     @Environment(NodeAppModel.self) private var appModel
@@ -125,6 +125,9 @@ struct RootCanvas: View {
                     sessionKey: self.appModel.chatSessionKey,
                     agentName: self.appModel.activeAgentName,
                     userAccent: self.appModel.seamColor)
+                    .environment(self.appModel)
+                    .environment(self.appModel.voiceWake)
+                    .environment(self.gatewayController)
             case .quickSetup:
                 GatewayQuickSetupSheet()
                     .environment(self.appModel)
@@ -165,32 +168,22 @@ struct RootCanvas: View {
             self.updateCanvasDebugStatus()
             self.updateHomeCanvasState()
         }
-        .onChange(of: self.appModel.gatewayServerName) { _, _ in
+        .onChange(of: self.appModel.gatewayConnectionRevision) { _, _ in
+            let newValue = self.appModel.gatewayServerName
             self.updateCanvasDebugStatus()
             self.updateHomeCanvasState()
-        }
-        .onChange(of: self.appModel.gatewayServerName) { _, newValue in
-            if newValue != nil {
-                self.showOnboarding = false
-            }
+            guard newValue != nil else { return }
+            self.showOnboarding = false
+            self.onboardingComplete = true
+            self.hasConnectedOnce = true
+            OnboardingStateStore.markCompleted(mode: nil)
+            self.maybeAutoOpenSettings()
         }
         .onChange(of: self.onboardingRequestID) { _, _ in
             self.evaluateOnboardingPresentation(force: true)
         }
-        .onChange(of: self.appModel.gatewayRemoteAddress) { _, _ in
-            self.updateCanvasDebugStatus()
-            self.updateHomeCanvasState()
-        }
         .onChange(of: self.appModel.homeCanvasRevision) { _, _ in
             self.updateHomeCanvasState()
-        }
-        .onChange(of: self.appModel.gatewayServerName) { _, newValue in
-            if newValue != nil {
-                self.onboardingComplete = true
-                self.hasConnectedOnce = true
-                OnboardingStateStore.markCompleted(mode: nil)
-            }
-            self.maybeAutoOpenSettings()
         }
         .onChange(of: self.appModel.openChatRequestID) { _, _ in
             self.presentedSheet = .chat
@@ -239,13 +232,7 @@ struct RootCanvas: View {
 
     private func updateHomeCanvasState() {
         let payload = self.makeHomeCanvasPayload()
-        guard let data = try? JSONEncoder().encode(payload),
-              let json = String(data: data, encoding: .utf8)
-        else {
-            self.appModel.screen.updateHomeCanvasState(json: nil)
-            return
-        }
-        self.appModel.screen.updateHomeCanvasState(json: json)
+        self.appModel.screen.updateHomeCanvasState(payload)
     }
 
     private func makeHomeCanvasPayload() -> HomeCanvasPayload {
@@ -262,7 +249,7 @@ struct RootCanvas: View {
                 eyebrow: "Connected to \(gatewayLabel)",
                 title: "Your agents are ready",
                 subtitle:
-                "This phone stays dormant until the gateway needs it, then wakes, syncs, and goes back to sleep.",
+                    "This phone stays dormant until the gateway needs it, then wakes, syncs, and goes back to sleep.",
                 gatewayLabel: gatewayLabel,
                 activeAgentName: self.appModel.activeAgentName,
                 activeAgentBadge: agents.first(where: { $0.isActive })?.badge ?? "OC",
@@ -274,9 +261,9 @@ struct RootCanvas: View {
             return HomeCanvasPayload(
                 gatewayState: "connecting",
                 eyebrow: "Reconnecting",
-                title: "OpenClaw is syncing back up",
+                title: "KeyClaw is syncing back up",
                 subtitle:
-                "The gateway session is coming back online. "
+                    "The gateway session is coming back online. "
                     + "Agent shortcuts should settle automatically in a moment.",
                 gatewayLabel: gatewayLabel,
                 activeAgentName: self.appModel.activeAgentName,
@@ -288,10 +275,10 @@ struct RootCanvas: View {
         case .error, .disconnected:
             return HomeCanvasPayload(
                 gatewayState: self.gatewayStatus == .error ? "error" : "offline",
-                eyebrow: "Welcome to OpenClaw",
+                eyebrow: "Welcome to KeyClaw",
                 title: "Your phone stays quiet until it is needed",
                 subtitle:
-                "Pair this device to your gateway to wake it only for real work, "
+                    "Pair this device to your gateway to wake it only for real work, "
                     + "keep a live agent overview handy, and avoid battery-draining background loops.",
                 gatewayLabel: gatewayLabel,
                 activeAgentName: "Main",
@@ -300,7 +287,7 @@ struct RootCanvas: View {
                 agentCount: agents.count,
                 agents: Array(agents.prefix(4)),
                 footer:
-                "When connected, the gateway can wake the phone with a silent push "
+                    "When connected, the gateway can wake the phone with a silent push "
                     + "instead of holding an always-on session.")
         }
     }
@@ -352,7 +339,7 @@ struct RootCanvas: View {
         let words = self.homeCanvasName(for: agent)
             .split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" })
             .prefix(2)
-        let initials = words.compactMap(\.first).map(String.init).joined()
+        let initials = words.compactMap { $0.first }.map(String.init).joined()
         if !initials.isEmpty {
             return initials.uppercased()
         }
@@ -375,7 +362,7 @@ struct RootCanvas: View {
         guard !self.didEvaluateOnboarding else { return }
         self.didEvaluateOnboarding = true
         let route = Self.startupPresentationRoute(
-            gatewayConnected: self.appModel.gatewayServerName != nil,
+            gatewayConnected: self.appModel.isGatewayConnected,
             hasConnectedOnce: self.hasConnectedOnce,
             onboardingComplete: self.onboardingComplete,
             hasExistingGatewayConfig: self.hasExistingGatewayConfig(),
@@ -407,7 +394,7 @@ struct RootCanvas: View {
         guard !self.didAutoOpenSettings else { return }
         guard !self.showOnboarding else { return }
         let route = Self.startupPresentationRoute(
-            gatewayConnected: self.appModel.gatewayServerName != nil,
+            gatewayConnected: self.appModel.isGatewayConnected,
             hasConnectedOnce: self.hasConnectedOnce,
             onboardingComplete: self.onboardingComplete,
             hasExistingGatewayConfig: self.hasExistingGatewayConfig(),
@@ -422,7 +409,7 @@ struct RootCanvas: View {
             quickSetupDismissed: self.quickSetupDismissed,
             showOnboarding: self.showOnboarding,
             hasPresentedSheet: self.presentedSheet != nil,
-            gatewayConnected: self.appModel.gatewayServerName != nil,
+            gatewayConnected: self.appModel.isGatewayConnected,
             hasExistingGatewayConfig: self.hasExistingGatewayConfig(),
             discoveredGatewayCount: self.gatewayController.gateways.count)
         guard shouldPresent else { return }
@@ -430,7 +417,7 @@ struct RootCanvas: View {
     }
 }
 
-private struct HomeCanvasPayload: Codable {
+struct HomeCanvasPayload: Codable {
     var gatewayState: String
     var eyebrow: String
     var title: String
@@ -444,7 +431,7 @@ private struct HomeCanvasPayload: Codable {
     var footer: String
 }
 
-private struct HomeCanvasAgentCard: Codable {
+struct HomeCanvasAgentCard: Codable {
     var id: String
     var name: String
     var badge: String
@@ -458,6 +445,7 @@ private struct CanvasContent: View {
     @AppStorage("talk.button.enabled") private var talkButtonEnabled: Bool = true
     @State private var showGatewayActions: Bool = false
     @State private var showGatewayProblemDetails: Bool = false
+    @State private var showTalkComingSoonAlert: Bool = false
     var systemColorScheme: ColorScheme
     var gatewayStatus: StatusPill.GatewayState
     var voiceWakeEnabled: Bool
@@ -468,13 +456,8 @@ private struct CanvasContent: View {
     var openSettings: () -> Void
     var retryGatewayConnection: () -> Void
 
-    private var brightenButtons: Bool {
-        self.systemColorScheme == .light
-    }
-
-    private var talkActive: Bool {
-        self.appModel.talkMode.isEnabled || self.talkEnabled
-    }
+    private var brightenButtons: Bool { self.systemColorScheme == .light }
+    private var talkActive: Bool { self.appModel.talkMode.isEnabled || self.talkEnabled }
 
     var body: some View {
         ZStack {
@@ -508,9 +491,7 @@ private struct CanvasContent: View {
                     self.openChat()
                 },
                 onTalkTap: {
-                    let next = !self.talkActive
-                    self.talkEnabled = next
-                    self.appModel.setTalkEnabled(next)
+                    self.showTalkComingSoonAlert = true
                 },
                 onSettingsTap: {
                     self.openSettings()
@@ -561,6 +542,9 @@ private struct CanvasContent: View {
                         self.openSettings()
                     })
             }
+        }
+        .alert("Voice input is currently under development and not yet available.", isPresented: self.$showTalkComingSoonAlert) {
+            Button("OK", role: .cancel) {}
         }
         .onAppear {
             // Keep the runtime talk state aligned with persisted toggle state on cold launch.

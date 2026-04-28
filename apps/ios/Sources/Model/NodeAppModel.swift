@@ -1,15 +1,15 @@
-import Observation
 import OpenClawChatUI
 import OpenClawKit
 import OpenClawProtocol
+import Observation
 import os
 import Security
 import SwiftUI
 import UIKit
 import UserNotifications
 
-/// Wrap errors without pulling non-Sendable types into async notification paths.
-private struct NotificationCallError: Error {
+// Wrap errors without pulling non-Sendable types into async notification paths.
+private struct NotificationCallError: Error, Sendable {
     let message: String
 }
 
@@ -18,7 +18,7 @@ private struct GatewayRelayIdentityResponse: Decodable {
     let publicKey: String
 }
 
-/// Ensures notification requests return promptly even if the system prompt blocks.
+// Ensures notification requests return promptly even if the system prompt blocks.
 private final class NotificationInvokeLatch<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Result<T, NotificationCallError>, Never>?
@@ -61,7 +61,7 @@ final class NodeAppModel {
         let request: AgentDeepLink
     }
 
-    struct ExecApprovalPrompt: Identifiable, Equatable, Codable {
+    struct ExecApprovalPrompt: Identifiable, Equatable, Codable, Sendable {
         let id: String
         let commandText: String
         let commandPreview: String?
@@ -124,13 +124,16 @@ final class NodeAppModel {
     var gatewayDisplayStatusText: String {
         self.lastGatewayProblem?.statusText ?? self.gatewayStatusText
     }
-
+    var isGatewayConnected: Bool {
+        self.gatewayConnected
+    }
     var seamColorHex: String?
     private var mainSessionBaseKey: String = "main"
     var selectedAgentId: String?
     var gatewayDefaultAgentId: String?
     var gatewayAgents: [AgentSummary] = []
     var homeCanvasRevision: Int = 0
+    var gatewayConnectionRevision: Int = 0
     var lastShareEventText: String = "No share events yet."
     var openChatRequestID: Int = 0
     private(set) var pendingAgentDeepLinkPrompt: AgentDeepLinkPrompt?
@@ -142,13 +145,14 @@ final class NodeAppModel {
     private var lastAgentDeepLinkPromptAt: Date = .distantPast
     @ObservationIgnored private var queuedAgentDeepLinkPromptTask: Task<Void, Never>?
 
-    /// Primary "node" connection: used for device capabilities and node.invoke requests.
+    // Primary "node" connection: used for device capabilities and node.invoke requests.
     private let nodeGateway = GatewayNodeSession()
     // Secondary "operator" connection: used for chat/talk/config/voicewake requests.
     private let operatorGateway = GatewayNodeSession()
     private var nodeGatewayTask: Task<Void, Never>?
     private var operatorGatewayTask: Task<Void, Never>?
     private var voiceWakeSyncTask: Task<Void, Never>?
+    private var execApprovalSyncTask: Task<Void, Never>?
     @ObservationIgnored private var cameraHUDDismissTask: Task<Void, Never>?
     @ObservationIgnored private lazy var capabilityRouter: NodeCapabilityRouter = self.buildCapabilityRouter()
     private let gatewayHealthMonitor = GatewayHealthMonitor()
@@ -164,7 +168,6 @@ final class NodeAppModel {
     private let remindersService: any RemindersServicing
     private let motionService: any MotionServicing
     private let watchMessagingService: any WatchMessagingServicing
-    var lastAutoA2uiURL: String?
     private var pttVoiceWakeSuspended = false
     private var talkVoiceWakeSuspended = false
     private var backgroundVoiceWakeSuspended = false
@@ -189,14 +192,8 @@ final class NodeAppModel {
     private var apnsDeviceTokenHex: String?
     private var apnsLastRegisteredTokenHex: String?
     @ObservationIgnored private let pushRegistrationManager = PushRegistrationManager()
-    var gatewaySession: GatewayNodeSession {
-        self.nodeGateway
-    }
-
-    var operatorSession: GatewayNodeSession {
-        self.operatorGateway
-    }
-
+    var gatewaySession: GatewayNodeSession { self.nodeGateway }
+    var operatorSession: GatewayNodeSession { self.operatorGateway }
     private(set) var activeGatewayConnectConfig: GatewayConnectConfig?
 
     private static let watchExecApprovalBridgeStateKey = "watch.execApproval.bridge.state.v1"
@@ -241,9 +238,7 @@ final class NodeAppModel {
         self.watchMessagingService.setStatusHandler { [weak self] status in
             Task { @MainActor in
                 GatewayDiagnostics.log(
-                    "node app model: watch status callback "
-                        + "reachable=\(status.reachable) activation=\(status.activationState) "
-                        + "backgrounded=\(self?.isBackgrounded ?? false)")
+                    "node app model: watch status callback reachable=\(status.reachable) activation=\(status.activationState) backgrounded=\(self?.isBackgrounded ?? false)")
                 await self?.handleWatchMessagingStatusChanged(status)
             }
         }
@@ -298,16 +293,15 @@ final class NodeAppModel {
             }
         }
 
-        // Wire up A2UI action clicks (buttons, etc.)
         self.screen.onA2UIAction = { [weak self] body in
-            guard let self else { return }
-            Task { @MainActor in
-                await self.handleCanvasA2UIAction(body: body)
+            guard let self else {
+                return NativeA2UIActionDispatchResult(ok: false, errorText: "missing node app model")
             }
+            return await self.handleCanvasA2UIAction(body: body)
         }
     }
 
-    private func handleCanvasA2UIAction(body: [String: Any]) async {
+    private func handleCanvasA2UIAction(body: [String: Any]) async -> NativeA2UIActionDispatchResult {
         let userActionAny = body["userAction"] ?? body
         let userAction: [String: Any] = {
             if let dict = userActionAny as? [String: Any] { return dict }
@@ -319,9 +313,13 @@ final class NodeAppModel {
             }
             return [:]
         }()
-        guard !userAction.isEmpty else { return }
+        guard !userAction.isEmpty else {
+            return NativeA2UIActionDispatchResult(ok: false, errorText: "invalid action payload")
+        }
 
-        guard let name = OpenClawCanvasA2UIAction.extractActionName(userAction) else { return }
+        guard let name = OpenClawCanvasA2UIAction.extractActionName(userAction) else {
+            return NativeA2UIActionDispatchResult(ok: false, errorText: "missing action name")
+        }
         let actionId: String = {
             let id = (userAction["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return id.isEmpty ? UUID().uuidString : id
@@ -353,36 +351,26 @@ final class NodeAppModel {
             contextJSON: contextJSON)
         let message = OpenClawCanvasA2UIAction.formatAgentMessage(messageContext)
 
-        let ok: Bool
-        var errorText: String?
         if await !self.isGatewayConnected() {
-            ok = false
-            errorText = "gateway not connected"
-        } else {
-            do {
-                try await self.sendAgentRequest(link: AgentDeepLink(
-                    message: message,
-                    sessionKey: sessionKey,
-                    thinking: "low",
-                    deliver: false,
-                    to: nil,
-                    channel: nil,
-                    timeoutSeconds: nil,
-                    key: actionId))
-                ok = true
-            } catch {
-                ok = false
-                errorText = error.localizedDescription
-            }
+            return NativeA2UIActionDispatchResult(ok: false, errorText: "gateway not connected")
         }
 
-        let js = OpenClawCanvasA2UIAction.jsDispatchA2UIActionStatus(actionId: actionId, ok: ok, error: errorText)
         do {
-            _ = try await self.screen.eval(javaScript: js)
+            try await self.sendAgentRequest(link: AgentDeepLink(
+                message: message,
+                sessionKey: sessionKey,
+                thinking: "low",
+                deliver: false,
+                to: nil,
+                channel: nil,
+                timeoutSeconds: nil,
+                key: actionId))
+            return NativeA2UIActionDispatchResult(ok: true)
         } catch {
-            // ignore
+            return NativeA2UIActionDispatchResult(ok: false, errorText: error.localizedDescription)
         }
     }
+
 
     func setScenePhase(_ phase: ScenePhase) {
         let keepTalkActive = UserDefaults.standard.bool(forKey: "talk.background.enabled")
@@ -435,7 +423,7 @@ final class NodeAppModel {
                         let operatorWasConnected = await MainActor.run { self.operatorConnected }
                         if operatorWasConnected {
                             // Prefer keeping the connection if it's healthy; reconnect only when needed.
-                            let healthy = await (try? self.operatorGateway.request(
+                            let healthy = (try? await self.operatorGateway.request(
                                 method: "health",
                                 paramsJSON: nil,
                                 timeoutSeconds: 2)) != nil
@@ -518,7 +506,7 @@ final class NodeAppModel {
         self.backgroundReconnectSuppressed = false
         let leaseLogMessage =
             "Background reconnect lease reason=\(reason) "
-                + "seconds=\(leaseSeconds) wasSuppressed=\(wasSuppressed)"
+            + "seconds=\(leaseSeconds) wasSuppressed=\(wasSuppressed)"
         self.pushWakeLogger.info("\(leaseLogMessage, privacy: .public)")
     }
 
@@ -531,7 +519,7 @@ final class NodeAppModel {
         guard changed else { return }
         let suppressLogMessage =
             "Background reconnect suppressed reason=\(reason) "
-                + "disconnect=\(disconnectIfNeeded)"
+            + "disconnect=\(disconnectIfNeeded)"
         self.pushWakeLogger.info("\(suppressLogMessage, privacy: .public)")
         guard disconnectIfNeeded else { return }
         Task { [weak self] in
@@ -548,6 +536,7 @@ final class NodeAppModel {
                     self.gatewayRemoteAddress = nil
                     self.showLocalCanvasOnDisconnect()
                 }
+                self.gatewayConnectionRevision &+= 1
             }
         }
     }
@@ -652,7 +641,7 @@ final class NodeAppModel {
                 self.applyMainSessionKey(decoded.mainkey)
 
                 let selected = (self.selectedAgentId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !selected.isEmpty, !decoded.agents.contains(where: { $0.id == selected }) {
+                if !selected.isEmpty && !decoded.agents.contains(where: { $0.id == selected }) {
                     self.selectedAgentId = nil
                 }
                 self.talkMode.updateMainSessionKey(self.mainSessionKey)
@@ -743,6 +732,55 @@ final class NodeAppModel {
         }
     }
 
+    private func startExecApprovalSync() async {
+        self.execApprovalSyncTask?.cancel()
+        self.execApprovalSyncTask = Task { [weak self] in
+            guard let self else { return }
+
+            struct ApprovalRequestedPayload: Decodable {
+                var id: String
+            }
+
+            struct ApprovalResolvedPayload: Decodable {
+                var id: String
+            }
+
+            let stream = await self.operatorGateway.subscribeServerEvents(bufferingNewest: 200)
+            for await evt in stream {
+                if Task.isCancelled { return }
+                guard let payload = evt.payload else { continue }
+                switch evt.event {
+                case "exec.approval.requested":
+                    guard
+                        let decoded = try? GatewayPayloadDecoding.decode(payload, as: ApprovalRequestedPayload.self)
+                    else { continue }
+                    let approvalId = decoded.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !approvalId.isEmpty else { continue }
+                    let outcome = await self.fetchExecApprovalPrompt(
+                        approvalId: approvalId,
+                        sourceReason: "live_request")
+                    switch outcome {
+                    case let .loaded(prompt):
+                        self.presentFetchedExecApprovalPrompt(prompt)
+                    case .stale:
+                        self.clearPendingExecApprovalPromptIfMatches(approvalId)
+                    case .failed:
+                        continue
+                    }
+                case "exec.approval.resolved":
+                    guard
+                        let decoded = try? GatewayPayloadDecoding.decode(payload, as: ApprovalResolvedPayload.self)
+                    else { continue }
+                    let approvalId = decoded.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !approvalId.isEmpty else { continue }
+                    self.clearPendingExecApprovalPromptIfMatches(approvalId)
+                default:
+                    continue
+                }
+            }
+        }
+    }
+
     private func applyTalkModeSync(enabled: Bool, phase: String?) {
         _ = phase
         guard self.talkMode.isEnabled != enabled else { return }
@@ -775,7 +813,8 @@ final class NodeAppModel {
                     let data = try await self.operatorGateway.request(
                         method: "health",
                         paramsJSON: nil,
-                        timeoutSeconds: 6)
+                        timeoutSeconds: 6
+                    )
                     guard let decoded = try? JSONDecoder().decode(OpenClawGatewayHealthOK.self, from: data) else {
                         return false
                     }
@@ -923,56 +962,28 @@ final class NodeAppModel {
     private func handleCanvasInvoke(_ req: BridgeInvokeRequest) async throws -> BridgeInvokeResponse {
         switch req.command {
         case OpenClawCanvasCommand.present.rawValue:
-            // iOS ignores placement hints; canvas always fills the screen.
             let params = (try? Self.decodeParams(OpenClawCanvasPresentParams.self, from: req.paramsJSON)) ??
                 OpenClawCanvasPresentParams()
             let url = params.url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if url.isEmpty {
                 self.screen.showDefaultCanvas()
+                return BridgeInvokeResponse(id: req.id, ok: true)
             } else {
-                let trustedA2UIURL = await self.resolveA2UIHostURL()
-                self.screen.navigate(
-                    to: url,
-                    trustA2UIActions: trustedA2UIURL == Self.normalizeURLForTrustComparison(url))
+                self.screen.showUnsupportedCanvas(urlString: url)
+                return self.canvasWebUnsupportedResponse(id: req.id)
             }
-            return BridgeInvokeResponse(id: req.id, ok: true)
         case OpenClawCanvasCommand.hide.rawValue:
             self.screen.showDefaultCanvas()
             return BridgeInvokeResponse(id: req.id, ok: true)
         case OpenClawCanvasCommand.navigate.rawValue:
             let params = try Self.decodeParams(OpenClawCanvasNavigateParams.self, from: req.paramsJSON)
             let trimmedURL = params.url.trimmingCharacters(in: .whitespacesAndNewlines)
-            let trustedA2UIURL = await self.resolveA2UIHostURL()
-            self.screen.navigate(
-                to: trimmedURL,
-                trustA2UIActions: trustedA2UIURL == Self.normalizeURLForTrustComparison(trimmedURL))
-            return BridgeInvokeResponse(id: req.id, ok: true)
+            self.screen.showUnsupportedCanvas(urlString: trimmedURL)
+            return self.canvasWebUnsupportedResponse(id: req.id)
         case OpenClawCanvasCommand.evalJS.rawValue:
-            let params = try Self.decodeParams(OpenClawCanvasEvalParams.self, from: req.paramsJSON)
-            let result = try await self.screen.eval(javaScript: params.javaScript)
-            let payload = try Self.encodePayload(["result": result])
-            return BridgeInvokeResponse(id: req.id, ok: true, payloadJSON: payload)
+            return self.canvasWebUnsupportedResponse(id: req.id)
         case OpenClawCanvasCommand.snapshot.rawValue:
-            let params = try? Self.decodeParams(OpenClawCanvasSnapshotParams.self, from: req.paramsJSON)
-            let format = params?.format ?? .jpeg
-            let maxWidth: CGFloat? = {
-                if let raw = params?.maxWidth, raw > 0 { return CGFloat(raw) }
-                // Keep default snapshots comfortably below the gateway client's maxPayload.
-                // For full-res, clients should explicitly request a larger maxWidth.
-                return switch format {
-                case .png: 900
-                case .jpeg: 1600
-                }
-            }()
-            let base64 = try await self.screen.snapshotBase64(
-                maxWidth: maxWidth,
-                format: format,
-                quality: params?.quality)
-            let payload = try Self.encodePayload([
-                "format": format == .jpeg ? "jpeg" : "png",
-                "base64": base64,
-            ])
-            return BridgeInvokeResponse(id: req.id, ok: true, payloadJSON: payload)
+            return self.canvasWebUnsupportedResponse(id: req.id)
         default:
             return BridgeInvokeResponse(
                 id: req.id,
@@ -981,36 +992,21 @@ final class NodeAppModel {
         }
     }
 
+    private func canvasWebUnsupportedResponse(id: String) -> BridgeInvokeResponse {
+        BridgeInvokeResponse(
+            id: id,
+            ok: false,
+            error: OpenClawNodeError(
+                code: .unavailable,
+                message: "CANVAS_WEB_UNSUPPORTED_ON_IOS: iOS canvas is native-only; use canvas.a2ui.push/reset instead"))
+    }
+
     private func handleCanvasA2UIInvoke(_ req: BridgeInvokeRequest) async throws -> BridgeInvokeResponse {
         let command = req.command
         switch command {
         case OpenClawCanvasA2UICommand.reset.rawValue:
-            switch await self.ensureA2UIReadyWithCapabilityRefresh(timeoutMs: 5000) {
-            case .ready:
-                break
-            case .hostNotConfigured:
-                return BridgeInvokeResponse(
-                    id: req.id,
-                    ok: false,
-                    error: OpenClawNodeError(
-                        code: .unavailable,
-                        message: "A2UI_HOST_NOT_CONFIGURED: gateway did not advertise canvas host"))
-            case .hostUnavailable:
-                return BridgeInvokeResponse(
-                    id: req.id,
-                    ok: false,
-                    error: OpenClawNodeError(
-                        code: .unavailable,
-                        message: "A2UI_HOST_UNAVAILABLE: A2UI host not reachable"))
-            }
-            let json = try await self.screen.eval(javaScript: """
-            (() => {
-              const host = globalThis.openclawA2UI;
-              if (!host) return JSON.stringify({ ok: false, error: "missing openclawA2UI" });
-              return JSON.stringify(host.reset());
-            })()
-            """)
-            return BridgeInvokeResponse(id: req.id, ok: true, payloadJSON: json)
+            let payloadJSON = try Self.encodePayload(self.screen.resetA2UI())
+            return BridgeInvokeResponse(id: req.id, ok: true, payloadJSON: payloadJSON)
 
         case OpenClawCanvasA2UICommand.push.rawValue, OpenClawCanvasA2UICommand.pushJSONL.rawValue:
             let messages: [OpenClawKit.AnyCodable]
@@ -1027,42 +1023,8 @@ final class NodeAppModel {
                     messages = try OpenClawCanvasA2UIJSONL.decodeMessagesFromJSONL(params.jsonl)
                 }
             }
-
-            switch await self.ensureA2UIReadyWithCapabilityRefresh(timeoutMs: 5000) {
-            case .ready:
-                break
-            case .hostNotConfigured:
-                return BridgeInvokeResponse(
-                    id: req.id,
-                    ok: false,
-                    error: OpenClawNodeError(
-                        code: .unavailable,
-                        message: "A2UI_HOST_NOT_CONFIGURED: gateway did not advertise canvas host"))
-            case .hostUnavailable:
-                return BridgeInvokeResponse(
-                    id: req.id,
-                    ok: false,
-                    error: OpenClawNodeError(
-                        code: .unavailable,
-                        message: "A2UI_HOST_UNAVAILABLE: A2UI host not reachable"))
-            }
-
-            let messagesJSON = try OpenClawCanvasA2UIJSONL.encodeMessagesJSONArray(messages)
-            let js = """
-            (() => {
-              try {
-                const host = globalThis.openclawA2UI;
-                if (!host) return JSON.stringify({ ok: false, error: "missing openclawA2UI" });
-                const messages = \(messagesJSON);
-                return JSON.stringify(host.applyMessages(messages));
-              } catch (e) {
-                return JSON.stringify({ ok: false, error: String(e?.message ?? e) });
-              }
-            })()
-            """
-            let resultJSON = try await self.screen.eval(javaScript: js)
-            return BridgeInvokeResponse(id: req.id, ok: true, payloadJSON: resultJSON)
-
+            let payloadJSON = try Self.encodePayload(self.screen.applyA2UIMessages(messages))
+            return BridgeInvokeResponse(id: req.id, ok: true, payloadJSON: payloadJSON)
         default:
             return BridgeInvokeResponse(
                 id: req.id,
@@ -1300,8 +1262,8 @@ final class NodeAppModel {
     }
 
     private static func isNotificationAuthorizationAllowed(
-        _ status: NotificationAuthorizationStatus) -> Bool
-    {
+        _ status: NotificationAuthorizationStatus
+    ) -> Bool {
         switch status {
         case .authorized, .provisional, .ephemeral:
             true
@@ -1312,8 +1274,8 @@ final class NodeAppModel {
 
     private func runNotificationCall<T: Sendable>(
         timeoutSeconds: Double,
-        operation: @escaping @Sendable () async throws -> T) async -> Result<T, NotificationCallError>
-    {
+        operation: @escaping @Sendable () async throws -> T
+    ) async -> Result<T, NotificationCallError> {
         let latch = NotificationInvokeLatch<T>()
         var opTask: Task<Void, Never>?
         var timeoutTask: Task<Void, Never>?
@@ -1487,11 +1449,12 @@ final class NodeAppModel {
                 error: OpenClawNodeError(code: .invalidRequest, message: "INVALID_REQUEST: unknown command"))
         }
     }
+
 }
 
-extension NodeAppModel {
-    /// Central registry for node invoke routing to keep commands in one place.
-    private func buildCapabilityRouter() -> NodeCapabilityRouter {
+private extension NodeAppModel {
+    // Central registry for node invoke routing to keep commands in one place.
+    func buildCapabilityRouter() -> NodeCapabilityRouter {
         var handlers: [String: NodeCapabilityRouter.Handler] = [:]
 
         func register(_ commands: [String], handler: @escaping NodeCapabilityRouter.Handler) {
@@ -1615,7 +1578,7 @@ extension NodeAppModel {
         return NodeCapabilityRouter(handlers: handlers)
     }
 
-    private func handleWatchInvoke(_ req: BridgeInvokeRequest) async throws -> BridgeInvokeResponse {
+    func handleWatchInvoke(_ req: BridgeInvokeRequest) async throws -> BridgeInvokeResponse {
         switch req.command {
         case OpenClawWatchCommand.status.rawValue:
             let status = await self.watchMessagingService.status()
@@ -1632,7 +1595,7 @@ extension NodeAppModel {
             let normalizedParams = Self.normalizeWatchNotifyParams(params)
             let title = normalizedParams.title
             let body = normalizedParams.body
-            if title.isEmpty, body.isEmpty {
+            if title.isEmpty && body.isEmpty {
                 return BridgeInvokeResponse(
                     id: req.id,
                     ok: false,
@@ -1675,18 +1638,18 @@ extension NodeAppModel {
         }
     }
 
-    private func locationMode() -> OpenClawLocationMode {
+    func locationMode() -> OpenClawLocationMode {
         let raw = UserDefaults.standard.string(forKey: "location.enabledMode") ?? "off"
         return OpenClawLocationMode(rawValue: raw) ?? .off
     }
 
-    private func isLocationPreciseEnabled() -> Bool {
+    func isLocationPreciseEnabled() -> Bool {
         // iOS settings now expose a single location mode control.
         // Default location tool precision stays high unless a command explicitly requests balanced.
         true
     }
 
-    fileprivate static func decodeParams<T: Decodable>(_ type: T.Type, from json: String?) throws -> T {
+    static func decodeParams<T: Decodable>(_ type: T.Type, from json: String?) throws -> T {
         guard let json, let data = json.data(using: .utf8) else {
             throw NSError(domain: "Gateway", code: 20, userInfo: [
                 NSLocalizedDescriptionKey: "INVALID_REQUEST: paramsJSON required",
@@ -1695,7 +1658,7 @@ extension NodeAppModel {
         return try JSONDecoder().decode(type, from: data)
     }
 
-    fileprivate static func encodePayload(_ obj: some Encodable) throws -> String {
+    static func encodePayload(_ obj: some Encodable) throws -> String {
         let data = try JSONEncoder().encode(obj)
         guard let json = String(bytes: data, encoding: .utf8) else {
             throw NSError(domain: "NodeAppModel", code: 21, userInfo: [
@@ -1705,17 +1668,17 @@ extension NodeAppModel {
         return json
     }
 
-    private func isCameraEnabled() -> Bool {
+    func isCameraEnabled() -> Bool {
         // Default-on: if the key doesn't exist yet, treat it as enabled.
         if UserDefaults.standard.object(forKey: "camera.enabled") == nil { return true }
         return UserDefaults.standard.bool(forKey: "camera.enabled")
     }
 
-    private func triggerCameraFlash() {
+    func triggerCameraFlash() {
         self.cameraFlashNonce &+= 1
     }
 
-    private func showCameraHUD(text: String, kind: CameraHUDKind, autoHideSeconds: Double? = nil) {
+    func showCameraHUD(text: String, kind: CameraHUDKind, autoHideSeconds: Double? = nil) {
         self.cameraHUDDismissTask?.cancel()
 
         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
@@ -1837,6 +1800,8 @@ extension NodeAppModel {
         self.operatorGatewayTask = nil
         self.voiceWakeSyncTask?.cancel()
         self.voiceWakeSyncTask = nil
+        self.execApprovalSyncTask?.cancel()
+        self.execApprovalSyncTask = nil
         LiveActivityManager.shared.handleDisconnect()
         self.gatewayHealthMonitor.stop()
         Task {
@@ -1856,11 +1821,12 @@ extension NodeAppModel {
         self.talkMode.updateMainSessionKey(self.mainSessionKey)
         ShareGatewayRelaySettings.clearConfig()
         self.showLocalCanvasOnDisconnect()
+        self.gatewayConnectionRevision &+= 1
     }
 }
 
-extension NodeAppModel {
-    private func prepareForGatewayConnect(url: URL, stableID: String) {
+private extension NodeAppModel {
+    func prepareForGatewayConnect(url: URL, stableID: String) {
         self.gatewayAutoReconnectEnabled = true
         self.gatewayPairingPaused = false
         self.gatewayPairingRequestId = nil
@@ -1875,27 +1841,35 @@ extension NodeAppModel {
         self.operatorConnected = false
         self.voiceWakeSyncTask?.cancel()
         self.voiceWakeSyncTask = nil
+        self.execApprovalSyncTask?.cancel()
+        self.execApprovalSyncTask = nil
         LiveActivityManager.shared.handleDisconnect()
         self.gatewayDefaultAgentId = nil
         self.gatewayAgents = []
         self.selectedAgentId = GatewaySettingsStore.loadGatewaySelectedAgentId(stableID: stableID)
         self.homeCanvasRevision &+= 1
         self.apnsLastRegisteredTokenHex = nil
+        self.gatewayConnectionRevision &+= 1
     }
 
-    private func clearGatewayConnectionProblem() {
+    func clearGatewayConnectionProblem() {
         self.lastGatewayProblem = nil
         self.gatewayPairingPaused = false
         self.gatewayPairingRequestId = nil
     }
 
-    private func applyGatewayConnectionProblem(_ problem: GatewayConnectionProblem) {
+    func applyGatewayConnectionProblem(_ problem: GatewayConnectionProblem) {
         self.lastGatewayProblem = problem
         self.gatewayStatusText = problem.statusText
         self.gatewayServerName = nil
         self.gatewayRemoteAddress = nil
         self.gatewayConnected = false
-        self.showLocalCanvasOnDisconnect()
+        // Keep the current canvas alive for transient/retryable failures.
+        // Hard failures still pause reconnect below, which is enough to surface the error
+        // without forcing an immediate UI swap.
+        if problem.pauseReconnect || !self.gatewayAutoReconnectEnabled {
+            self.showLocalCanvasOnDisconnect()
+        }
         if problem.pauseReconnect {
             self.gatewayAutoReconnectEnabled = false
         }
@@ -1906,16 +1880,17 @@ extension NodeAppModel {
             self.gatewayPairingPaused = false
             self.gatewayPairingRequestId = nil
         }
+        self.gatewayConnectionRevision &+= 1
     }
 
-    private func shouldKeepGatewayProblemStatus(forDisconnectReason reason: String) -> Bool {
+    func shouldKeepGatewayProblemStatus(forDisconnectReason reason: String) -> Bool {
         guard let lastGatewayProblem else { return false }
         return GatewayConnectionProblemMapper.shouldPreserve(
             previousProblem: lastGatewayProblem,
             overDisconnectReason: reason)
     }
 
-    private func shouldStartOperatorGatewayLoop(
+    func shouldStartOperatorGatewayLoop(
         token: String?,
         bootstrapToken: String?,
         password: String?,
@@ -1928,12 +1903,12 @@ extension NodeAppModel {
             hasStoredOperatorToken: self.hasStoredGatewayRoleToken("operator"))
     }
 
-    private func hasStoredGatewayRoleToken(_ role: String) -> Bool {
+    func hasStoredGatewayRoleToken(_ role: String) -> Bool {
         let identity = DeviceIdentityStore.loadOrCreate()
         return DeviceAuthStore.loadToken(deviceId: identity.deviceId, role: role) != nil
     }
 
-    fileprivate nonisolated static func shouldStartOperatorGatewayLoop(
+    nonisolated static func shouldStartOperatorGatewayLoop(
         token: String?,
         bootstrapToken: String?,
         password: String?,
@@ -1954,8 +1929,7 @@ extension NodeAppModel {
         return hasStoredOperatorToken
     }
 
-    fileprivate nonisolated static func clearingBootstrapToken(in config: GatewayConnectConfig?)
-    -> GatewayConnectConfig? {
+    nonisolated static func clearingBootstrapToken(in config: GatewayConnectConfig?) -> GatewayConnectConfig? {
         guard let config else { return nil }
         let trimmedBootstrapToken = config.bootstrapToken?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1970,7 +1944,7 @@ extension NodeAppModel {
             nodeOptions: config.nodeOptions)
     }
 
-    private func currentGatewayReconnectAuth(
+    func currentGatewayReconnectAuth(
         fallbackToken: String?,
         fallbackBootstrapToken: String?,
         fallbackPassword: String?) -> (token: String?, bootstrapToken: String?, password: String?)
@@ -1981,7 +1955,7 @@ extension NodeAppModel {
         return (fallbackToken, fallbackBootstrapToken, fallbackPassword)
     }
 
-    private func clearPersistedGatewayBootstrapTokenIfNeeded() {
+    func clearPersistedGatewayBootstrapTokenIfNeeded() {
         // Always drop the in-memory bootstrap token after the first successful
         // bootstrap connect so reconnect loops cannot reuse a spent token.
         self.activeGatewayConnectConfig = Self.clearingBootstrapToken(in: self.activeGatewayConnectConfig)
@@ -2005,7 +1979,7 @@ extension NodeAppModel {
         sessionBox: WebSocketSessionBox?) async
     {
         self.clearPersistedGatewayBootstrapTokenIfNeeded()
-        if self.operatorGatewayTask == nil, self.shouldStartOperatorGatewayLoop(
+        if self.operatorGatewayTask == nil && self.shouldStartOperatorGatewayLoop(
             token: token,
             bootstrapToken: nil,
             password: password,
@@ -2026,7 +2000,7 @@ extension NodeAppModel {
         _ = await self.requestNotificationAuthorizationIfNeeded()
     }
 
-    private func refreshBackgroundReconnectSuppressionIfNeeded(source: String) {
+    func refreshBackgroundReconnectSuppressionIfNeeded(source: String) {
         guard self.isBackgrounded else { return }
         guard !self.backgroundReconnectSuppressed else { return }
         guard let leaseUntil = self.backgroundReconnectLeaseUntil else {
@@ -2038,12 +2012,12 @@ extension NodeAppModel {
         }
     }
 
-    private func shouldPauseReconnectLoopInBackground(source: String) -> Bool {
+    func shouldPauseReconnectLoopInBackground(source: String) -> Bool {
         self.refreshBackgroundReconnectSuppressionIfNeeded(source: source)
         return self.isBackgrounded && self.backgroundReconnectSuppressed
     }
 
-    private func startOperatorGatewayLoop(
+    func startOperatorGatewayLoop(
         url: URL,
         stableID: String,
         token: String?,
@@ -2110,6 +2084,7 @@ extension NodeAppModel {
                             await self.refreshShareRouteFromGateway()
                             await self.registerAPNsTokenIfNeeded()
                             await self.startVoiceWakeSync()
+                            await self.startExecApprovalSync()
                             await MainActor.run { LiveActivityManager.shared.handleReconnect() }
                             await MainActor.run { self.startGatewayHealthMonitor() }
                         },
@@ -2122,6 +2097,10 @@ extension NodeAppModel {
                             }
                             GatewayDiagnostics.log("operator gateway disconnected reason=\(reason)")
                             await MainActor.run { self.stopGatewayHealthMonitor() }
+                            await MainActor.run {
+                                self.execApprovalSyncTask?.cancel()
+                                self.execApprovalSyncTask = nil
+                            }
                         },
                         onInvoke: { req in
                             // Operator session should not handle node.invoke requests.
@@ -2147,7 +2126,7 @@ extension NodeAppModel {
 
     // Legacy reconnect state machine; follow-up refactor needed to split into helpers.
     // swiftlint:disable:next function_body_length
-    private func startNodeGatewayLoop(
+    func startNodeGatewayLoop(
         url: URL,
         stableID: String,
         token: String?,
@@ -2180,19 +2159,20 @@ extension NodeAppModel {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     continue
                 }
-                await MainActor.run {
-                    self.gatewayStatusText = (attempt == 0) ? "Connecting…" : "Reconnecting…"
-                    self.gatewayServerName = nil
-                    self.gatewayRemoteAddress = nil
-                    let liveActivity = LiveActivityManager.shared
+                        await MainActor.run {
+                            self.gatewayStatusText = (attempt == 0) ? "Connecting…" : "Reconnecting…"
+                            self.gatewayServerName = nil
+                            self.gatewayRemoteAddress = nil
+                            let liveActivity = LiveActivityManager.shared
                     if liveActivity.isActive {
                         liveActivity.handleConnecting()
                     } else {
-                        liveActivity.startActivity(
-                            agentName: self.selectedAgentId ?? "main",
-                            sessionKey: self.mainSessionKey)
-                    }
-                }
+                                liveActivity.startActivity(
+                                    agentName: self.selectedAgentId ?? "main",
+                                    sessionKey: self.mainSessionKey)
+                            }
+                            self.gatewayConnectionRevision &+= 1
+                        }
 
                 do {
                     let epochMs = Int(Date().timeIntervalSince1970 * 1000)
@@ -2218,11 +2198,12 @@ extension NodeAppModel {
                                 self.gatewayConnected = true
                                 self.screen.errorText = nil
                                 UserDefaults.standard.set(true, forKey: "gateway.autoconnect")
+                                self.gatewayConnectionRevision &+= 1
                             }
                             let usedBootstrapToken =
                                 reconnectAuth.token?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false &&
                                 reconnectAuth.bootstrapToken?.trimmingCharacters(in: .whitespacesAndNewlines)
-                                .isEmpty == false
+                                    .isEmpty == false
                             if usedBootstrapToken {
                                 await self.handleSuccessfulBootstrapGatewayOnboarding(
                                     url: url,
@@ -2236,7 +2217,8 @@ extension NodeAppModel {
                                 (
                                     sessionKey: self.mainSessionKey,
                                     deliveryChannel: self.shareDeliveryChannel,
-                                    deliveryTo: self.shareDeliveryTo)
+                                    deliveryTo: self.shareDeliveryTo
+                                )
                             }
                             ShareGatewayRelaySettings.saveConfig(
                                 ShareGatewayRelayConfig(
@@ -2248,7 +2230,8 @@ extension NodeAppModel {
                                     deliveryTo: relayData.deliveryTo))
                             GatewayDiagnostics.log(
                                 "gateway connected host=\(url.host ?? "?") "
-                                    + "scheme=\(url.scheme ?? "?")")
+                                    + "scheme=\(url.scheme ?? "?")"
+                            )
                             if let addr = await self.nodeGateway.currentRemoteAddress() {
                                 await MainActor.run { self.gatewayRemoteAddress = addr }
                             }
@@ -2277,7 +2260,10 @@ extension NodeAppModel {
                                 self.gatewayServerName = nil
                                 self.gatewayRemoteAddress = nil
                                 self.gatewayConnected = false
-                                self.showLocalCanvasOnDisconnect()
+                                if !self.gatewayAutoReconnectEnabled {
+                                    self.showLocalCanvasOnDisconnect()
+                                }
+                                self.gatewayConnectionRevision &+= 1
                             }
                             GatewayDiagnostics.log("gateway disconnected reason: \(reason)")
                         },
@@ -2299,8 +2285,8 @@ extension NodeAppModel {
                     if Task.isCancelled { break }
                     if !didFallbackClientId,
                        let fallbackClientId = self.legacyClientIdFallback(
-                           currentClientId: currentOptions.clientId,
-                           error: error)
+                        currentClientId: currentOptions.clientId,
+                        error: error)
                     {
                         didFallbackClientId = true
                         currentOptions.clientId = fallbackClientId
@@ -2324,7 +2310,10 @@ extension NodeAppModel {
                             self.gatewayServerName = nil
                             self.gatewayRemoteAddress = nil
                             self.gatewayConnected = false
-                            self.showLocalCanvasOnDisconnect()
+                            if !self.gatewayAutoReconnectEnabled {
+                                self.showLocalCanvasOnDisconnect()
+                            }
+                            self.gatewayConnectionRevision &+= 1
                         }
                         return nextProblem
                     }
@@ -2368,11 +2357,12 @@ extension NodeAppModel {
                 self.mainSessionBaseKey = "main"
                 self.talkMode.updateMainSessionKey(self.mainSessionKey)
                 self.showLocalCanvasOnDisconnect()
+                self.gatewayConnectionRevision &+= 1
             }
         }
     }
 
-    private func shouldRequestOperatorApprovalScope(token: String?, password: String?) -> Bool {
+    func shouldRequestOperatorApprovalScope(token: String?, password: String?) -> Bool {
         let identity = DeviceIdentityStore.loadOrCreate()
         let storedOperatorScopes = DeviceAuthStore
             .loadToken(deviceId: identity.deviceId, role: "operator")?
@@ -2383,37 +2373,28 @@ extension NodeAppModel {
             storedOperatorScopes: storedOperatorScopes)
     }
 
-    fileprivate nonisolated static func shouldRequestOperatorApprovalScope(
+    nonisolated static func shouldRequestOperatorApprovalScope(
         token: String?,
         password: String?,
-        storedOperatorScopes: [String]) -> Bool
-    {
-        let trimmedToken = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !trimmedToken.isEmpty {
-            return true
-        }
-        let trimmedPassword = password?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !trimmedPassword.isEmpty {
-            return true
-        }
-        return storedOperatorScopes.contains("operator.approvals")
+        storedOperatorScopes: [String]
+    ) -> Bool {
+        _ = token
+        _ = password
+        _ = storedOperatorScopes
+        return true
     }
 
-    private func makeOperatorConnectOptions(
+    func makeOperatorConnectOptions(
         clientId: String,
         displayName: String?,
-        includeApprovalScope: Bool) -> GatewayConnectOptions
-    {
-        var scopes = ["operator.read", "operator.write", "operator.talk.secrets"]
-        // Preserve reconnect compatibility for older paired operator tokens that were
-        // approved before iOS requested operator.approvals by default.
-        if includeApprovalScope {
-            scopes.append("operator.approvals")
-        }
+        includeApprovalScope: Bool
+    ) -> GatewayConnectOptions {
+        _ = includeApprovalScope
+        let scopes = ["operator.read", "operator.write", "operator.talk.secrets", "operator.approvals"]
         return GatewayConnectOptions(
             role: "operator",
             scopes: scopes,
-            caps: [],
+            caps: ["tool-events"],
             commands: [],
             permissions: [:],
             clientId: clientId,
@@ -2422,7 +2403,7 @@ extension NodeAppModel {
             includeDeviceIdentity: true)
     }
 
-    private func legacyClientIdFallback(currentClientId: String, error: Error) -> String? {
+    func legacyClientIdFallback(currentClientId: String, error: Error) -> String? {
         let normalizedClientId = currentClientId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard normalizedClientId == "openclaw-ios" else { return nil }
         let message = error.localizedDescription.lowercased()
@@ -2432,7 +2413,7 @@ extension NodeAppModel {
         return "moltbot-ios"
     }
 
-    private func isOperatorConnected() async -> Bool {
+    func isOperatorConnected() async -> Bool {
         self.operatorConnected
     }
 }
@@ -2572,9 +2553,8 @@ extension NodeAppModel {
                 PendingForegroundNodeActionsResponse.self,
                 from: payload)
             guard !decoded.actions.isEmpty else { return }
-            self.pendingActionLogger
-                .info("pending actions trigger=\(trigger, privacy: .public)")
-            self.pendingActionLogger.info("pending actions count=\(decoded.actions.count, privacy: .public)")
+            self.pendingActionLogger.info(
+                "Pending actions pulled trigger=\(trigger, privacy: .public) count=\(decoded.actions.count, privacy: .public)")
             await self.applyPendingForegroundNodeActions(decoded.actions, trigger: trigger)
         } catch {
             // Best-effort only.
@@ -2596,10 +2576,8 @@ extension NodeAppModel {
                 command: action.command,
                 paramsJSON: action.paramsJSON)
             let result = await self.handleInvoke(req)
-            self.pendingActionLogger
-                .info("pending replay trigger=\(trigger, privacy: .public) id=\(action.id, privacy: .public)")
-            self.pendingActionLogger.info("pending replay ok=\(result.ok, privacy: .public)")
-            self.pendingActionLogger.info("pending replay command=\(action.command, privacy: .public)")
+            self.pendingActionLogger.info(
+                "Pending action replay trigger=\(trigger, privacy: .public) id=\(action.id, privacy: .public) command=\(action.command, privacy: .public) ok=\(result.ok, privacy: .public)")
             guard result.ok else { return }
             let acked = await self.ackPendingForegroundNodeAction(
                 id: action.id,
@@ -2616,29 +2594,27 @@ extension NodeAppModel {
     {
         do {
             let payload = try JSONEncoder().encode(PendingForegroundNodeActionsAckRequest(ids: [id]))
-            let paramsJSON = String(bytes: payload, encoding: .utf8) ?? "{}"
+            let paramsJSON = String(decoding: payload, as: UTF8.self)
             _ = try await self.nodeGateway.request(
                 method: "node.pending.ack",
                 paramsJSON: paramsJSON,
                 timeoutSeconds: 6)
             return true
         } catch {
-            self.pendingActionLogger
-                .error("pending ack failed trigger=\(trigger, privacy: .public) id=\(id, privacy: .public)")
-            self.pendingActionLogger.error("pending ack command=\(command, privacy: .public)")
-            self.pendingActionLogger.error("pending ack error=\(String(describing: error), privacy: .public)")
+            self.pendingActionLogger.error(
+                "Pending action ack failed trigger=\(trigger, privacy: .public) id=\(id, privacy: .public) command=\(command, privacy: .public) error=\(String(describing: error), privacy: .public)")
             return false
         }
     }
 
     private func handleWatchQuickReply(_ event: WatchQuickReplyEvent) async {
-        switch await self.watchReplyCoordinator.ingest(event, isGatewayConnected: self.isGatewayConnected()) {
+        switch self.watchReplyCoordinator.ingest(event, isGatewayConnected: await self.isGatewayConnected()) {
         case .dropMissingFields:
             self.watchReplyLogger.info("watch reply dropped: missing replyId/actionId")
-        case let .deduped(replyId):
+        case .deduped(let replyId):
             self.watchReplyLogger.debug(
                 "watch reply deduped replyId=\(replyId, privacy: .public)")
-        case let .queue(replyId, actionId):
+        case .queue(let replyId, let actionId):
             self.watchReplyLogger.info(
                 "watch reply queued replyId=\(replyId, privacy: .public) action=\(actionId, privacy: .public)")
         case .forward:
@@ -2647,7 +2623,7 @@ extension NodeAppModel {
     }
 
     private func flushQueuedWatchRepliesIfConnected() async {
-        for event in await self.watchReplyCoordinator.drainIfConnected(self.isGatewayConnected()) {
+        for event in self.watchReplyCoordinator.drainIfConnected(await self.isGatewayConnected()) {
             await self.forwardWatchReplyToAgent(event)
         }
     }
@@ -2669,13 +2645,13 @@ extension NodeAppModel {
             try await self.sendAgentRequest(link: link)
             let forwardedMessage =
                 "watch reply forwarded replyId=\(event.replyId) "
-                    + "action=\(event.actionId)"
+                + "action=\(event.actionId)"
             self.watchReplyLogger.info("\(forwardedMessage, privacy: .public)")
             self.openChatRequestID &+= 1
         } catch {
             let failedMessage =
                 "watch reply forwarding failed replyId=\(event.replyId) "
-                    + "error=\(error.localizedDescription)"
+                + "error=\(error.localizedDescription)"
             self.watchReplyLogger.error("\(failedMessage, privacy: .public)")
             self.watchReplyCoordinator.requeueFront(event)
         }
@@ -2752,9 +2728,7 @@ extension NodeAppModel {
 
     private func handleWatchMessagingStatusChanged(_ status: WatchMessagingStatus) async {
         GatewayDiagnostics.log(
-            "watch exec approval: status changed "
-                + "reachable=\(status.reachable) activation=\(status.activationState) "
-                + "backgrounded=\(self.isBackgrounded)")
+            "watch exec approval: status changed reachable=\(status.reachable) activation=\(status.activationState) backgrounded=\(self.isBackgrounded)")
         guard self.isBackgrounded else { return }
         guard status.supported, status.paired, status.appInstalled else { return }
         guard status.reachable || status.activationState == "activated" else { return }
@@ -2769,8 +2743,7 @@ extension NodeAppModel {
         self.pendingWatchExecApprovalRecoveryIDs.append(normalizedApprovalID)
         self.pendingWatchExecApprovalRecoveryIDs.sort()
         GatewayDiagnostics.log(
-            "watch exec approval: queued recovery "
-                + "id=\(normalizedApprovalID) pendingCount=\(self.pendingWatchExecApprovalRecoveryIDs.count)")
+            "watch exec approval: queued recovery id=\(normalizedApprovalID) pendingCount=\(self.pendingWatchExecApprovalRecoveryIDs.count)")
         self.persistWatchExecApprovalBridgeState()
     }
 
@@ -2781,8 +2754,7 @@ extension NodeAppModel {
         self.pendingWatchExecApprovalRecoveryIDs.removeAll { $0 == normalizedApprovalID }
         guard self.pendingWatchExecApprovalRecoveryIDs.count != originalCount else { return }
         GatewayDiagnostics.log(
-            "watch exec approval: cleared recovery "
-                + "id=\(normalizedApprovalID) pendingCount=\(self.pendingWatchExecApprovalRecoveryIDs.count)")
+            "watch exec approval: cleared recovery id=\(normalizedApprovalID) pendingCount=\(self.pendingWatchExecApprovalRecoveryIDs.count)")
         self.persistWatchExecApprovalBridgeState()
     }
 
@@ -2820,7 +2792,7 @@ extension NodeAppModel {
             risk: nil)
     }
 
-    private nonisolated static func shouldResetWatchExecApprovalResolvingStateOnPrompt(
+    nonisolated private static func shouldResetWatchExecApprovalResolvingStateOnPrompt(
         reason: String) -> Bool
     {
         reason == "resolve_retry"
@@ -2837,11 +2809,8 @@ extension NodeAppModel {
             self.watchExecApprovalLogger.debug(
                 "watch exec approval prompt sent id=\(prompt.id, privacy: .public) reason=\(reason, privacy: .public)")
         } catch {
-            self.watchExecApprovalLogger
-                .error(
-                    "watch approval prompt failed id=\(prompt.id, privacy: .public) reason=\(reason, privacy: .public)")
             self.watchExecApprovalLogger.error(
-                "watch approval prompt error=\(error.localizedDescription, privacy: .public)")
+                "watch exec approval prompt failed id=\(prompt.id, privacy: .public) reason=\(reason, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
         }
         await self.syncWatchExecApprovalSnapshot(reason: "\(reason)_snapshot")
     }
@@ -2862,11 +2831,8 @@ extension NodeAppModel {
         do {
             _ = try await self.watchMessagingService.sendExecApprovalResolved(message)
         } catch {
-            self.watchExecApprovalLogger
-                .error(
-                    "watch approval resolve failed id=\(normalizedApprovalID, privacy: .public)")
             self.watchExecApprovalLogger.error(
-                "watch approval resolve error=\(error.localizedDescription, privacy: .public)")
+                "watch exec approval resolved update failed id=\(normalizedApprovalID, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
         }
         await self.syncWatchExecApprovalSnapshot(reason: "resolved_snapshot")
     }
@@ -2885,11 +2851,8 @@ extension NodeAppModel {
         do {
             _ = try await self.watchMessagingService.sendExecApprovalExpired(message)
         } catch {
-            self.watchExecApprovalLogger
-                .error(
-                    "watch approval expiry failed id=\(normalizedApprovalID, privacy: .public)")
             self.watchExecApprovalLogger.error(
-                "watch approval expiry error=\(error.localizedDescription, privacy: .public)")
+                "watch exec approval expiry update failed id=\(normalizedApprovalID, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
         }
         await self.syncWatchExecApprovalSnapshot(reason: "expired_\(reason.rawValue)")
     }
@@ -2897,9 +2860,7 @@ extension NodeAppModel {
     private func syncWatchExecApprovalSnapshot(reason: String) async {
         self.pruneExpiredWatchExecApprovalPrompts()
         GatewayDiagnostics.log(
-            "watch exec approval: sync snapshot start "
-                + "reason=\(reason) cacheCount=\(self.watchExecApprovalPromptsByID.count) "
-                + "backgrounded=\(self.isBackgrounded)")
+            "watch exec approval: sync snapshot start reason=\(reason) cacheCount=\(self.watchExecApprovalPromptsByID.count) backgrounded=\(self.isBackgrounded)")
         let approvals = self.watchExecApprovalPromptsByID.values
             .sorted { lhs, rhs in
                 let lhsExpires = lhs.expiresAtMs ?? Int.max
@@ -2918,18 +2879,13 @@ extension NodeAppModel {
             _ = try await self.watchMessagingService.syncExecApprovalSnapshot(message)
             GatewayDiagnostics.log(
                 "watch exec approval: sync snapshot sent reason=\(reason) count=\(approvals.count)")
-            self.watchExecApprovalLogger
-                .debug("watch approval snapshot reason=\(reason, privacy: .public)")
             self.watchExecApprovalLogger.debug(
-                "watch approval snapshot count=\(approvals.count, privacy: .public)")
+                "watch exec approval snapshot sent reason=\(reason, privacy: .public) count=\(approvals.count, privacy: .public)")
         } catch {
             GatewayDiagnostics.log(
                 "watch exec approval: sync snapshot failed reason=\(reason) error=\(error.localizedDescription)")
-            self.watchExecApprovalLogger
-                .error(
-                    "watch approval snapshot failed reason=\(reason, privacy: .public)")
             self.watchExecApprovalLogger.error(
-                "watch approval snapshot error=\(error.localizedDescription, privacy: .public)")
+                "watch exec approval snapshot failed reason=\(reason, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -2940,7 +2896,7 @@ extension NodeAppModel {
         GatewayDiagnostics.log("watch exec approval: refresh on demand end reason=\(reason)")
     }
 
-    private nonisolated static func watchExecApprovalIDsNeedingFetch(
+    nonisolated private static func watchExecApprovalIDsNeedingFetch(
         candidateIDs: [String],
         cachedApprovalIDs: [String]) -> [String]
     {
@@ -2968,10 +2924,7 @@ extension NodeAppModel {
             candidateIDs: approvalIDs,
             cachedApprovalIDs: Array(self.watchExecApprovalPromptsByID.keys))
         GatewayDiagnostics.log(
-            "watch exec approval: hydrate candidates "
-                + "reason=\(reason) ids=\(approvalIDs.joined(separator: ",")) "
-                + "missing=\(missingApprovalIDs.joined(separator: ",")) "
-                + "cached=\(self.watchExecApprovalPromptsByID.count)")
+            "watch exec approval: hydrate candidates reason=\(reason) ids=\(approvalIDs.joined(separator: ",")) missing=\(missingApprovalIDs.joined(separator: ",")) cached=\(self.watchExecApprovalPromptsByID.count)")
         guard !missingApprovalIDs.isEmpty else {
             self.watchExecApprovalLogger.debug(
                 "watch exec approval hydrate skipped reason=\(reason, privacy: .public): no missing approval ids")
@@ -2995,10 +2948,8 @@ extension NodeAppModel {
                     forApprovalID: approvalId,
                     notificationCenter: self.notificationCenter)
             case let .failed(message):
-                self.watchExecApprovalLogger
-                    .error("watch approval hydrate failed id=\(approvalId, privacy: .public)")
-                self.watchExecApprovalLogger.error("watch approval hydrate reason=\(reason, privacy: .public)")
-                self.watchExecApprovalLogger.error("watch approval hydrate error=\(message, privacy: .public)")
+                self.watchExecApprovalLogger.error(
+                    "watch exec approval hydrate failed id=\(approvalId, privacy: .public) reason=\(reason, privacy: .public) error=\(message, privacy: .public)")
             }
         }
     }
@@ -3079,10 +3030,8 @@ extension NodeAppModel {
                 reason: .notFound)
             return true
         case let .failed(message):
-            self.watchExecApprovalLogger
-                .error(
-                    "watch approval push fetch failed id=\(normalizedApprovalID, privacy: .public)")
-            self.watchExecApprovalLogger.error("watch approval push fetch error=\(message, privacy: .public)")
+            self.watchExecApprovalLogger.error(
+                "watch exec approval push fetch failed id=\(normalizedApprovalID, privacy: .public) error=\(message, privacy: .public)")
             return false
         }
     }
@@ -3111,9 +3060,9 @@ extension NodeAppModel {
         let pushKind = Self.openclawPushKind(userInfo)
         let receivedMessage =
             "Silent push received wakeId=\(wakeId) "
-                + "kind=\(pushKind) "
-                + "backgrounded=\(self.isBackgrounded) "
-                + "autoReconnect=\(self.gatewayAutoReconnectEnabled)"
+            + "kind=\(pushKind) "
+            + "backgrounded=\(self.isBackgrounded) "
+            + "autoReconnect=\(self.gatewayAutoReconnectEnabled)"
         self.pushWakeLogger.info("\(receivedMessage, privacy: .public)")
 
         if await ExecApprovalNotificationBridge.handleResolvedPushIfNeeded(
@@ -3128,16 +3077,13 @@ extension NodeAppModel {
             return true
         }
 
-        let execApprovalPushKind = ExecApprovalNotificationBridge.payloadKind(userInfo: userInfo)
-        let isExecApprovalRequestPush = execApprovalPushKind == ExecApprovalNotificationBridge.requestedKind
-        if isExecApprovalRequestPush,
+        if ExecApprovalNotificationBridge.payloadKind(userInfo: userInfo) == ExecApprovalNotificationBridge.requestedKind,
            let approvalId = ExecApprovalNotificationBridge.approvalID(from: userInfo)
         {
             let handled = await self.handleExecApprovalRequestedRemotePush(approvalId: approvalId)
             if handled {
-                self.execApprovalNotificationLogger
-                    .info(
-                        "handled approval push wakeId=\(wakeId, privacy: .public) id=\(approvalId, privacy: .public)")
+                self.execApprovalNotificationLogger.info(
+                    "Handled exec approval request push wakeId=\(wakeId, privacy: .public) id=\(approvalId, privacy: .public)")
             }
             return handled
         }
@@ -3145,9 +3091,9 @@ extension NodeAppModel {
         let result = await self.reconnectGatewaySessionsForSilentPushIfNeeded(wakeId: wakeId)
         let outcomeMessage =
             "Silent push outcome wakeId=\(wakeId) "
-                + "applied=\(result.applied) "
-                + "reason=\(result.reason) "
-                + "durationMs=\(result.durationMs)"
+            + "applied=\(result.applied) "
+            + "reason=\(result.reason) "
+            + "durationMs=\(result.durationMs)"
         self.pushWakeLogger.info("\(outcomeMessage, privacy: .public)")
         return result.applied
     }
@@ -3156,16 +3102,16 @@ extension NodeAppModel {
         let wakeId = Self.makePushWakeAttemptID()
         let receivedMessage =
             "Background refresh wake received wakeId=\(wakeId) "
-                + "trigger=\(trigger) "
-                + "backgrounded=\(self.isBackgrounded) "
-                + "autoReconnect=\(self.gatewayAutoReconnectEnabled)"
+            + "trigger=\(trigger) "
+            + "backgrounded=\(self.isBackgrounded) "
+            + "autoReconnect=\(self.gatewayAutoReconnectEnabled)"
         self.pushWakeLogger.info("\(receivedMessage, privacy: .public)")
         let result = await self.reconnectGatewaySessionsForSilentPushIfNeeded(wakeId: wakeId)
         let outcomeMessage =
             "Background refresh wake outcome wakeId=\(wakeId) "
-                + "applied=\(result.applied) "
-                + "reason=\(result.reason) "
-                + "durationMs=\(result.durationMs)"
+            + "applied=\(result.applied) "
+            + "reason=\(result.reason) "
+            + "durationMs=\(result.durationMs)"
         self.pushWakeLogger.info("\(outcomeMessage, privacy: .public)")
         return result.applied
     }
@@ -3185,7 +3131,7 @@ extension NodeAppModel {
         {
             let throttledMessage =
                 "Location wake throttled wakeId=\(wakeId) "
-                    + "elapsedSec=\(now.timeIntervalSince(last))"
+                + "elapsedSec=\(now.timeIntervalSince(last))"
             self.locationWakeLogger.info("\(throttledMessage, privacy: .public)")
             return
         }
@@ -3193,15 +3139,15 @@ extension NodeAppModel {
 
         let beginMessage =
             "Location wake begin wakeId=\(wakeId) "
-                + "backgrounded=\(self.isBackgrounded) "
-                + "autoReconnect=\(self.gatewayAutoReconnectEnabled)"
+            + "backgrounded=\(self.isBackgrounded) "
+            + "autoReconnect=\(self.gatewayAutoReconnectEnabled)"
         self.locationWakeLogger.info("\(beginMessage, privacy: .public)")
         let result = await self.reconnectGatewaySessionsForSilentPushIfNeeded(wakeId: wakeId)
         let triggerMessage =
             "Location wake trigger wakeId=\(wakeId) "
-                + "applied=\(result.applied) "
-                + "reason=\(result.reason) "
-                + "durationMs=\(result.durationMs)"
+            + "applied=\(result.applied) "
+            + "reason=\(result.reason) "
+            + "durationMs=\(result.durationMs)"
         self.locationWakeLogger.info("\(triggerMessage, privacy: .public)")
 
         guard result.applied else { return }
@@ -3229,7 +3175,7 @@ extension NodeAppModel {
             return
         }
         let usesRelayTransport = await self.pushRegistrationManager.usesRelayTransport
-        if !usesRelayTransport, token == self.apnsLastRegisteredTokenHex {
+        if !usesRelayTransport && token == self.apnsLastRegisteredTokenHex {
             return
         }
         guard let topic = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -3358,9 +3304,8 @@ extension NodeAppModel {
             self.clearPendingExecApprovalPromptIfMatches(approvalId)
             await self.publishWatchExecApprovalExpired(approvalId: approvalId, reason: .notFound)
         case let .failed(message):
-            self.execApprovalNotificationLogger
-                .error("approval prompt fetch failed id=\(approvalId, privacy: .public)")
-            self.execApprovalNotificationLogger.error("approval prompt fetch reason=\(message, privacy: .public)")
+            self.execApprovalNotificationLogger.error(
+                "Exec approval prompt fetch failed id=\(approvalId, privacy: .public) reason=\(message, privacy: .public)")
         }
     }
 
@@ -3398,7 +3343,7 @@ extension NodeAppModel {
             expiresAtMs: details.expiresAtMs)
     }
 
-    private nonisolated static func shouldUseBackgroundAwareExecApprovalReconnect(
+    nonisolated private static func shouldUseBackgroundAwareExecApprovalReconnect(
         sourceReason: String,
         isBackgrounded: Bool) -> Bool
     {
@@ -3416,22 +3361,24 @@ extension NodeAppModel {
         sourceReason: String? = nil) async -> ExecApprovalPromptFetchOutcome
     {
         let normalizedSourceReason = sourceReason?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fetchReason: String = if let normalizedSourceReason, !normalizedSourceReason.isEmpty {
-            normalizedSourceReason
+        let fetchReason: String
+        if let normalizedSourceReason, !normalizedSourceReason.isEmpty {
+            fetchReason = normalizedSourceReason
         } else {
-            "direct"
+            fetchReason = "direct"
         }
         GatewayDiagnostics.log(
             "watch exec approval: fetch prompt start id=\(approvalId) reason=\(fetchReason)")
-        let connected: Bool = if Self.shouldUseBackgroundAwareExecApprovalReconnect(
+        let connected: Bool
+        if Self.shouldUseBackgroundAwareExecApprovalReconnect(
             sourceReason: fetchReason,
             isBackgrounded: self.isBackgrounded)
         {
-            await self.ensureOperatorApprovalConnectionForWatchReview(
-                timeoutMs: 12000,
+            connected = await self.ensureOperatorApprovalConnectionForWatchReview(
+                timeoutMs: 12_000,
                 reason: fetchReason)
         } else {
-            await self.ensureOperatorApprovalConnection(timeoutMs: 12000)
+            connected = await self.ensureOperatorApprovalConnection(timeoutMs: 12_000)
         }
         guard connected else {
             GatewayDiagnostics.log(
@@ -3461,9 +3408,7 @@ extension NodeAppModel {
                 return .stale
             }
             GatewayDiagnostics.log(
-                "watch exec approval: fetch prompt failed "
-                    + "id=\(approvalId) reason=\(fetchReason) "
-                    + "error=\(error.localizedDescription)")
+                "watch exec approval: fetch prompt failed id=\(approvalId) reason=\(fetchReason) error=\(error.localizedDescription)")
             return .failed(message: error.localizedDescription)
         }
     }
@@ -3499,8 +3444,8 @@ extension NodeAppModel {
 
     func handleExecApprovalNotificationDecision(
         approvalId: String,
-        decision: String) async
-    {
+        decision: String
+    ) async {
         let normalizedApprovalID = approvalId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedApprovalID.isEmpty else { return }
 
@@ -3526,8 +3471,8 @@ extension NodeAppModel {
     private func resolveExecApprovalNotificationDecision(
         approvalId: String,
         decision: String,
-        sourceReason: String? = nil) async -> ExecApprovalResolutionOutcome
-    {
+        sourceReason: String? = nil
+    ) async -> ExecApprovalResolutionOutcome {
         let normalizedApprovalID = approvalId.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedDecision = decision.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedSourceReason = sourceReason?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3536,15 +3481,16 @@ extension NodeAppModel {
             return .failed(message: "Invalid approval request.")
         }
 
-        let connected: Bool = if Self.shouldUseBackgroundAwareExecApprovalReconnect(
+        let connected: Bool
+        if Self.shouldUseBackgroundAwareExecApprovalReconnect(
             sourceReason: resolutionReason,
             isBackgrounded: self.isBackgrounded)
         {
-            await self.ensureOperatorApprovalConnectionForWatchReview(
-                timeoutMs: 12000,
+            connected = await self.ensureOperatorApprovalConnectionForWatchReview(
+                timeoutMs: 12_000,
                 reason: resolutionReason)
         } else {
-            await self.ensureOperatorApprovalConnection(timeoutMs: 12000)
+            connected = await self.ensureOperatorApprovalConnection(timeoutMs: 12_000)
         }
         guard connected else {
             self.execApprovalNotificationLogger.error(
@@ -3599,7 +3545,7 @@ extension NodeAppModel {
         self.dismissPendingExecApprovalPrompt()
     }
 
-    private nonisolated static func isApprovalNotificationStaleError(_ error: Error) -> Bool {
+    nonisolated private static func isApprovalNotificationStaleError(_ error: Error) -> Bool {
         guard let gatewayError = error as? GatewayResponseError else { return false }
         if gatewayError.code != "INVALID_REQUEST" {
             return false
@@ -3610,7 +3556,7 @@ extension NodeAppModel {
         return gatewayError.message.lowercased().contains("unknown or expired approval id")
     }
 
-    private nonisolated static func isApprovalNotificationUnavailableError(_ error: Error) -> Bool {
+    nonisolated private static func isApprovalNotificationUnavailableError(_ error: Error) -> Bool {
         guard let gatewayError = error as? GatewayResponseError else { return false }
         if gatewayError.code != "INVALID_REQUEST" {
             return false
@@ -3692,43 +3638,37 @@ extension NodeAppModel {
         let reconnectReason = normalizedReason.isEmpty ? "watch_request" : normalizedReason
         if await self.isOperatorConnected() {
             GatewayDiagnostics.log(
-                "watch exec approval: watch_request_reconnect_connected "
-                    + "reason=\(reconnectReason) phase=already_connected")
+                "watch exec approval: watch_request_reconnect_connected reason=\(reconnectReason) phase=already_connected")
             return true
         }
 
         guard self.isBackgrounded else {
             GatewayDiagnostics.log(
-                "watch exec approval: watch_request_reconnect_begin "
-                    + "reason=\(reconnectReason) backgrounded=false strategy=default")
+                "watch exec approval: watch_request_reconnect_begin reason=\(reconnectReason) backgrounded=false strategy=default")
             let connected = await self.ensureOperatorApprovalConnection(timeoutMs: timeoutMs)
             GatewayDiagnostics.log(
-                "watch exec approval: watch_request_reconnect_\(connected ? "connected" : "timeout") "
-                    + "reason=\(reconnectReason) phase=foreground_delegate")
+                "watch exec approval: watch_request_reconnect_\(connected ? "connected" : "timeout") reason=\(reconnectReason) phase=foreground_delegate")
             return connected
         }
 
         guard self.gatewayAutoReconnectEnabled else {
             GatewayDiagnostics.log(
-                "watch exec approval: watch_request_reconnect_timeout "
-                    + "reason=\(reconnectReason) phase=auto_reconnect_disabled")
+                "watch exec approval: watch_request_reconnect_timeout reason=\(reconnectReason) phase=auto_reconnect_disabled")
             return false
         }
 
         guard let cfg = self.activeGatewayConnectConfig else {
             GatewayDiagnostics.log(
-                "watch exec approval: watch_request_reconnect_timeout "
-                    + "reason=\(reconnectReason) phase=no_active_gateway_config")
+                "watch exec approval: watch_request_reconnect_timeout reason=\(reconnectReason) phase=no_active_gateway_config")
             return false
         }
 
         GatewayDiagnostics.log(
             "watch exec approval: watch_request_reconnect_begin reason=\(reconnectReason) backgrounded=true")
-        let leaseSeconds = min(45.0, max(15.0, Double(max(timeoutMs, 1000)) / 1000.0 + 8.0))
+        let leaseSeconds = min(45.0, max(15.0, Double(max(timeoutMs, 1_000)) / 1000.0 + 8.0))
         self.grantBackgroundReconnectLease(seconds: leaseSeconds, reason: "watch_review_\(reconnectReason)")
         GatewayDiagnostics.log(
-            "watch exec approval: watch_request_reconnect_lease_granted "
-                + "reason=\(reconnectReason) seconds=\(leaseSeconds)")
+            "watch exec approval: watch_request_reconnect_lease_granted reason=\(reconnectReason) seconds=\(leaseSeconds)")
 
         let hadReconnectLoop = self.operatorGatewayTask != nil
         let canStartReconnectLoop = hadReconnectLoop || self.shouldStartOperatorGatewayLoop(
@@ -3738,24 +3678,20 @@ extension NodeAppModel {
             stableID: cfg.effectiveStableID)
         guard canStartReconnectLoop else {
             GatewayDiagnostics.log(
-                "watch exec approval: watch_request_reconnect_timeout "
-                    + "reason=\(reconnectReason) phase=no_operator_reconnect_auth")
+                "watch exec approval: watch_request_reconnect_timeout reason=\(reconnectReason) phase=no_operator_reconnect_auth")
             return false
         }
 
         self.ensureOperatorReconnectLoopIfNeeded()
         GatewayDiagnostics.log(
-            "watch exec approval: watch_request_reconnect_loop_\(hadReconnectLoop ? "reused" : "started") "
-                + "reason=\(reconnectReason)")
+            "watch exec approval: watch_request_reconnect_loop_\(hadReconnectLoop ? "reused" : "started") reason=\(reconnectReason)")
 
-        let initialWaitMs = min(2500, max(750, timeoutMs / 4))
+        let initialWaitMs = min(2_500, max(750, timeoutMs / 4))
         GatewayDiagnostics.log(
-            "watch exec approval: watch_request_reconnect_wait "
-                + "reason=\(reconnectReason) phase=initial timeoutMs=\(initialWaitMs)")
+            "watch exec approval: watch_request_reconnect_wait reason=\(reconnectReason) phase=initial timeoutMs=\(initialWaitMs)")
         if await self.waitForOperatorConnection(timeoutMs: initialWaitMs, pollMs: 200) {
             GatewayDiagnostics.log(
-                "watch exec approval: watch_request_reconnect_connected "
-                    + "reason=\(reconnectReason) phase=initial")
+                "watch exec approval: watch_request_reconnect_connected reason=\(reconnectReason) phase=initial")
             return true
         }
 
@@ -3780,12 +3716,10 @@ extension NodeAppModel {
 
         let remainingWaitMs = max(250, timeoutMs - initialWaitMs)
         GatewayDiagnostics.log(
-            "watch exec approval: watch_request_reconnect_wait "
-                + "reason=\(reconnectReason) phase=restart timeoutMs=\(remainingWaitMs)")
+            "watch exec approval: watch_request_reconnect_wait reason=\(reconnectReason) phase=restart timeoutMs=\(remainingWaitMs)")
         let connected = await self.waitForOperatorConnection(timeoutMs: remainingWaitMs, pollMs: 200)
         GatewayDiagnostics.log(
-            "watch exec approval: watch_request_reconnect_\(connected ? "connected" : "timeout") "
-                + "reason=\(reconnectReason) phase=restart")
+            "watch exec approval: watch_request_reconnect_\(connected ? "connected" : "timeout") reason=\(reconnectReason) phase=restart")
         return connected
     }
 
@@ -3798,8 +3732,8 @@ extension NodeAppModel {
     }
 
     private func reconnectGatewaySessionsForSilentPushIfNeeded(
-        wakeId: String) async -> SilentPushWakeAttemptResult
-    {
+        wakeId: String
+    ) async -> SilentPushWakeAttemptResult {
         let startedAt = Date()
         let makeResult: (Bool, String) -> SilentPushWakeAttemptResult = { applied, reason in
             let durationMs = Int(Date().timeIntervalSince(startedAt) * 1000)
@@ -3843,7 +3777,8 @@ extension NodeAppModel {
             let data = try await self.operatorGateway.request(
                 method: "voicewake.get",
                 paramsJSON: "{}",
-                timeoutSeconds: 8)
+                timeoutSeconds: 8
+            )
             guard let triggers = VoiceWakePreferences.decodeGatewayTriggers(from: data) else { return }
             VoiceWakePreferences.saveTriggerWords(triggers)
         } catch {
@@ -3901,7 +3836,8 @@ extension NodeAppModel {
         let message = link.message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else { return }
         self.deepLinkLogger.info(
-            "agent deep link messageChars=\(message.count) url=\(originalURL.absoluteString, privacy: .public)")
+            "agent deep link received messageChars=\(message.count) url=\(originalURL.absoluteString, privacy: .public)"
+        )
 
         if message.count > IOSDeepLinkAgentPolicy.maxMessageChars {
             self.screen.errorText = "Deep link too large (message exceeds "
@@ -4197,8 +4133,8 @@ extension NodeAppModel {
     func _test_makeOperatorConnectOptions(
         clientId: String,
         displayName: String?,
-        includeApprovalScope: Bool) -> GatewayConnectOptions
-    {
+        includeApprovalScope: Bool
+    ) -> GatewayConnectOptions {
         self.makeOperatorConnectOptions(
             clientId: clientId,
             displayName: displayName,
@@ -4268,8 +4204,8 @@ extension NodeAppModel {
         host: String?,
         nodeId: String?,
         agentId: String?,
-        expiresAtMs: Int?) -> ExecApprovalPrompt?
-    {
+        expiresAtMs: Int?
+    ) -> ExecApprovalPrompt? {
         self.makeExecApprovalPrompt(
             from: ExecApprovalGetResponse(
                 id: id,
@@ -4306,8 +4242,8 @@ extension NodeAppModel {
     nonisolated static func _test_shouldRequestOperatorApprovalScope(
         token: String?,
         password: String?,
-        storedOperatorScopes: [String]) -> Bool
-    {
+        storedOperatorScopes: [String]
+    ) -> Bool {
         self.shouldRequestOperatorApprovalScope(
             token: token,
             password: password,
@@ -4315,8 +4251,8 @@ extension NodeAppModel {
     }
 
     nonisolated static func _test_clearingBootstrapToken(
-        in config: GatewayConnectConfig?) -> GatewayConnectConfig?
-    {
+        in config: GatewayConnectConfig?
+    ) -> GatewayConnectConfig? {
         self.clearingBootstrapToken(in: config)
     }
 
@@ -4337,6 +4273,7 @@ extension NodeAppModel {
                 clientDisplayName: nil),
             sessionBox: nil)
     }
+
 }
 #endif
 // swiftlint:enable type_body_length file_length

@@ -34,6 +34,13 @@ public protocol OpenClawChatTransport: Sendable {
 extension OpenClawChatTransport {
     public func setActiveSessionKey(_: String) async throws {}
 
+    public func requestHistory(sessionKey _: String) async throws -> OpenClawChatHistoryPayload {
+        throw NSError(
+            domain: "OpenClawChatTransport",
+            code: 0,
+            userInfo: [NSLocalizedDescriptionKey: "chat.history not supported by this transport"])
+    }
+
     public func resetSession(sessionKey _: String) async throws {
         throw NSError(
             domain: "OpenClawChatTransport",

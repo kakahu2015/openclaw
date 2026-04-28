@@ -66,8 +66,7 @@ public enum GatewayTLSStore {
             !existing.isEmpty
         else { return }
         if GenericPasswordKeychainStore.loadString(service: self.keychainService, account: stableID) == nil {
-            guard GenericPasswordKeychainStore.saveString(existing, service: self.keychainService, account: stableID)
-            else {
+            guard GenericPasswordKeychainStore.saveString(existing, service: self.keychainService, account: stableID) else {
                 return
             }
         }
@@ -109,8 +108,8 @@ public final class GatewayTLSPinningSession: NSObject, WebSocketSessioning, URLS
     public func urlSession(
         _ session: URLSession,
         didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void)
-    {
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               let trust = challenge.protectionSpace.serverTrust
         else {
@@ -118,7 +117,7 @@ public final class GatewayTLSPinningSession: NSObject, WebSocketSessioning, URLS
             return
         }
 
-        let expected = self.params.expectedFingerprint.map(normalizeFingerprint)
+        let expected = params.expectedFingerprint.map(normalizeFingerprint)
         if let fingerprint = certificateFingerprint(trust) {
             if let expected {
                 if fingerprint == expected {
@@ -128,7 +127,7 @@ public final class GatewayTLSPinningSession: NSObject, WebSocketSessioning, URLS
                 }
                 return
             }
-            if self.params.allowTOFU {
+            if params.allowTOFU {
                 if let storeKey = params.storeKey {
                     GatewayTLSStore.saveFingerprint(fingerprint, stableID: storeKey)
                 }
@@ -138,7 +137,7 @@ public final class GatewayTLSPinningSession: NSObject, WebSocketSessioning, URLS
         }
 
         let ok = SecTrustEvaluateWithError(trust, nil)
-        if ok || !self.params.required {
+        if ok || !params.required {
             completionHandler(.useCredential, URLCredential(trust: trust))
         } else {
             completionHandler(.cancelAuthenticationChallenge, nil)

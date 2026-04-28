@@ -1,10 +1,10 @@
-import Foundation
 import OpenClawChatUI
 import OpenClawKit
 import OpenClawProtocol
+import Foundation
 import OSLog
 
-struct IOSGatewayChatTransport: OpenClawChatTransport {
+struct IOSGatewayChatTransport: OpenClawChatTransport, Sendable {
     private static let logger = Logger(subsystem: "ai.openclaw", category: "ios.chat.transport")
     private let gateway: GatewayNodeSession
 
@@ -34,6 +34,12 @@ struct IOSGatewayChatTransport: OpenClawChatTransport {
         return try JSONDecoder().decode(OpenClawChatSessionsListResponse.self, from: res)
     }
 
+    func listModels() async throws -> [OpenClawChatModelChoice] {
+        let res = try await self.gateway.request(method: "models.list", paramsJSON: "{}", timeoutSeconds: 15)
+        let decoded = try JSONDecoder().decode(ModelsListResult.self, from: res)
+        return decoded.models.map(Self.mapModelChoice)
+    }
+
     func setActiveSessionKey(_ sessionKey: String) async throws {
         // Operator clients receive chat events without node-style subscriptions.
         // (chat.subscribe is a node event, not an operator RPC method.)
@@ -53,6 +59,24 @@ struct IOSGatewayChatTransport: OpenClawChatTransport {
         _ = try await self.gateway.request(method: "sessions.compact", paramsJSON: json, timeoutSeconds: 10)
     }
 
+    func setSessionModel(sessionKey: String, model: String?) async throws {
+        let message = Self.modelDirectiveMessage(for: model)
+        _ = try await self.sendSlashCommand(
+            sessionKey: sessionKey,
+            message: message,
+            idempotencyKey: "ios-model-\(UUID().uuidString)")
+    }
+
+    func setSessionThinking(sessionKey: String, thinkingLevel: String) async throws {
+        struct Params: Codable {
+            var key: String
+            var thinkingLevel: String
+        }
+        let data = try JSONEncoder().encode(Params(key: sessionKey, thinkingLevel: thinkingLevel))
+        let json = String(data: data, encoding: .utf8)
+        _ = try await self.gateway.request(method: "sessions.patch", paramsJSON: json, timeoutSeconds: 15)
+    }
+
     func requestHistory(sessionKey: String) async throws -> OpenClawChatHistoryPayload {
         struct Params: Codable { var sessionKey: String }
         let data = try JSONEncoder().encode(Params(sessionKey: sessionKey))
@@ -68,11 +92,13 @@ struct IOSGatewayChatTransport: OpenClawChatTransport {
         idempotencyKey: String,
         attachments: [OpenClawChatAttachmentPayload]) async throws -> OpenClawChatSendResponse
     {
+        
         let startLogMessage =
             "chat.send start sessionKey=\(sessionKey) "
-                + "len=\(message.count) attachments=\(attachments.count)"
+            + "len=\(message.count) attachments=\(attachments.count)"
         Self.logger.info(
-            "\(startLogMessage, privacy: .public)")
+            "\(startLogMessage, privacy: .public)"
+        )
         struct Params: Codable {
             var sessionKey: String
             var message: String
@@ -92,7 +118,9 @@ struct IOSGatewayChatTransport: OpenClawChatTransport {
         let data = try JSONEncoder().encode(params)
         let json = String(data: data, encoding: .utf8)
         do {
-            let res = try await self.gateway.request(method: "chat.send", paramsJSON: json, timeoutSeconds: 35)
+            Self.logger.info("chat.send dispatching to gateway, json=\(json ?? "nil", privacy: .public)")
+            let res = try await self.gateway.request(method: "chat.send", paramsJSON: json, timeoutSeconds: 20)
+            Self.logger.info("chat.send gateway responded, raw=\(String(data: res, encoding: .utf8) ?? "nil", privacy: .public)")
             let decoded = try JSONDecoder().decode(OpenClawChatSendResponse.self, from: res)
             Self.logger.info("chat.send ok runId=\(decoded.runId, privacy: .public)")
             return decoded
@@ -106,6 +134,14 @@ struct IOSGatewayChatTransport: OpenClawChatTransport {
         let seconds = max(1, Int(ceil(Double(timeoutMs) / 1000.0)))
         let res = try await self.gateway.request(method: "health", paramsJSON: nil, timeoutSeconds: seconds)
         return (try? JSONDecoder().decode(OpenClawGatewayHealthOK.self, from: res))?.ok ?? true
+    }
+
+    static func modelDirectiveMessage(for model: String?) -> String {
+        let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            return "/model default"
+        }
+        return "/model \(trimmed)"
     }
 
     func events() -> AsyncStream<OpenClawChatTransportEvent> {
@@ -127,6 +163,7 @@ struct IOSGatewayChatTransport: OpenClawChatTransport {
                         continuation.yield(.health(ok: ok))
                     case "chat":
                         guard let payload = evt.payload else { break }
+                        Self.logger.info("events received chat event, raw=\(String(describing: payload), privacy: .public)")
                         if let chatPayload = try? GatewayPayloadDecoding.decode(
                             payload,
                             as: OpenClawChatEventPayload.self)
@@ -151,5 +188,39 @@ struct IOSGatewayChatTransport: OpenClawChatTransport {
                 task.cancel()
             }
         }
+    }
+
+    private static func mapModelChoice(_ model: OpenClawProtocol.ModelChoice) -> OpenClawChatModelChoice {
+        OpenClawChatModelChoice(
+            modelID: model.id,
+            name: model.name,
+            provider: model.provider,
+            alias: model.alias,
+            contextWindow: model.contextwindow)
+    }
+
+    private func sendSlashCommand(
+        sessionKey: String,
+        message: String,
+        idempotencyKey: String) async throws -> OpenClawChatSendResponse
+    {
+        struct Params: Codable {
+            var sessionKey: String
+            var message: String
+            var thinking: String
+            var timeoutMs: Int
+            var idempotencyKey: String
+        }
+
+        let params = Params(
+            sessionKey: sessionKey,
+            message: message,
+            thinking: "off",
+            timeoutMs: 30000,
+            idempotencyKey: idempotencyKey)
+        let data = try JSONEncoder().encode(params)
+        let json = String(data: data, encoding: .utf8)
+        let res = try await self.gateway.request(method: "chat.send", paramsJSON: json, timeoutSeconds: 20)
+        return try JSONDecoder().decode(OpenClawChatSendResponse.self, from: res)
     }
 }

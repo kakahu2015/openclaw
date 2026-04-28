@@ -1,9 +1,9 @@
 import AVFAudio
-import Foundation
-import Observation
 import OpenClawChatUI
 import OpenClawKit
 import OpenClawProtocol
+import Foundation
+import Observation
 import OSLog
 import Speech
 
@@ -87,7 +87,6 @@ final class TalkModeManager: NSObject {
     private var apiKey: String?
     private var voiceAliases: [String: String] = [:]
     private var interruptOnSpeech: Bool = true
-    private var gatewaySpeechLocaleID: String?
     private var mainSessionKey: String = "main"
     private var fallbackVoiceId: String?
     private var lastPlaybackWasPCM: Bool = false
@@ -99,7 +98,7 @@ final class TalkModeManager: NSObject {
 
     private var gateway: GatewayNodeSession?
     private var gatewayConnected = false
-    private var silenceWindow: TimeInterval = .init(TalkModeManager.defaultSilenceTimeoutMs) / 1000
+    private var silenceWindow: TimeInterval = TimeInterval(TalkModeManager.defaultSilenceTimeoutMs) / 1000
     private var lastAudioActivity: Date?
     private var noiseFloorSamples: [Double] = []
     private var noiseFloor: Double?
@@ -488,34 +487,31 @@ final class TalkModeManager: NSObject {
 
     private func startRecognition() throws {
         #if targetEnvironment(simulator)
-        if self.allowSimulatorCapture {
-            self.recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
-            self.recognitionRequest?.shouldReportPartialResults = true
-            return
-        }
-        if !self.allowSimulatorCapture {
-            throw NSError(domain: "TalkMode", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "Talk mode is not supported on the iOS simulator",
-            ])
-        }
+            if self.allowSimulatorCapture {
+                self.recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
+                self.recognitionRequest?.shouldReportPartialResults = true
+                return
+            }
+            if !self.allowSimulatorCapture {
+                throw NSError(domain: "TalkMode", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Talk mode is not supported on the iOS simulator",
+                ])
+            }
         #endif
 
         self.stopRecognition()
-        let localSpeechLocale = UserDefaults.standard.string(forKey: TalkSpeechLocale.storageKey)
-        let resolvedSpeech = TalkSpeechLocale.makeRecognizer(
-            localSelection: localSpeechLocale,
-            gatewaySelection: self.gatewaySpeechLocaleID)
-        self.speechRecognizer = resolvedSpeech.recognizer
+        self.speechRecognizer = Self.makeSpeechRecognizer()
         guard let recognizer = self.speechRecognizer else {
             throw NSError(domain: "TalkMode", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Speech recognizer unavailable",
             ])
         }
-        GatewayDiagnostics.log("talk speech: locale=\(resolvedSpeech.localeID ?? "default")")
 
         self.recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
         self.recognitionRequest?.shouldReportPartialResults = true
         self.recognitionRequest?.taskHint = .dictation
+        self.recognitionRequest?.contextualStrings = VoiceWakePreferences.sanitizeTriggerWords(
+            VoiceWakePreferences.loadTriggerWords())
         guard let request = self.recognitionRequest else { return }
 
         GatewayDiagnostics.log("talk audio: session \(Self.describeAudioSession())")
@@ -547,17 +543,18 @@ final class TalkModeManager: NSObject {
                         self.noiseFloor = avg
                         self.noiseFloorReady = true
                         self.noiseFloorSamples.removeAll(keepingCapacity: true)
-                        let threshold = min(0.35, max(0.12, avg + 0.10))
+                        let threshold = min(0.28, max(0.08, avg + 0.05))
                         GatewayDiagnostics.log(
                             "talk audio: noiseFloor=\(String(format: "%.3f", avg)) "
-                                + "threshold=\(String(format: "%.3f", threshold))")
+                                + "threshold=\(String(format: "%.3f", threshold))"
+                        )
                     }
                 }
 
                 let threshold: Double = if let floor = self.noiseFloor, self.noiseFloorReady {
-                    min(0.35, max(0.12, floor + 0.10))
+                    min(0.28, max(0.08, floor + 0.05))
                 } else {
-                    0.18
+                    0.10
                 }
                 if raw >= threshold {
                     self.lastAudioActivity = Date()
@@ -566,7 +563,7 @@ final class TalkModeManager: NSObject {
         }
         self.audioTapDiagnostics = tapDiagnostics
         let tapBlock = Self.makeAudioTapAppendCallback(request: request, diagnostics: tapDiagnostics)
-        input.installTap(onBus: 0, bufferSize: 2048, format: format, block: tapBlock)
+        input.installTap(onBus: 0, bufferSize: 1024, format: format, block: tapBlock)
         self.inputTapInstalled = true
 
         self.audioEngine.prepare()
@@ -575,7 +572,8 @@ final class TalkModeManager: NSObject {
 
         GatewayDiagnostics.log(
             "talk speech: recognition started mode=\(String(describing: self.captureMode)) "
-                + "engineRunning=\(self.audioEngine.isRunning)")
+                + "engineRunning=\(self.audioEngine.isRunning)"
+        )
         self.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             guard let self else { return }
             if let error {
@@ -588,6 +586,14 @@ final class TalkModeManager: NSObject {
                         self.statusText = "Listening"
                     }
                     self.logger.debug("speech recognition cancelled")
+                    return
+                }
+                let hasTranscript = !self.lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let isBenignNoSpeech = lowered.contains("no speech detected") &&
+                    (hasTranscript || !self.isListening || self.captureMode == .idle)
+                if isBenignNoSpeech {
+                    GatewayDiagnostics.log("talk speech: ignored terminal no-speech after transcript/stop")
+                    self.logger.debug("speech recognition benign no-speech after transcript/stop")
                     return
                 }
                 GatewayDiagnostics.log("talk speech: error=\(msg)")
@@ -620,6 +626,9 @@ final class TalkModeManager: NSObject {
                 }
             }
             Task { @MainActor in
+                if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.lastAudioActivity = Date()
+                }
                 await self.handleTranscript(transcript: transcript, isFinal: result.isFinal)
             }
         }
@@ -720,7 +729,7 @@ final class TalkModeManager: NSObject {
             guard self.isListening, !self.isSpeechOutputActive else { return }
             let transcript = self.lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !transcript.isEmpty else { return }
-            let lastActivity = [self.lastHeard, self.lastAudioActivity].compactMap(\.self).max()
+            let lastActivity = [self.lastHeard, self.lastAudioActivity].compactMap { $0 }.max()
             guard let lastActivity else { return }
             if Date().timeIntervalSince(lastActivity) < self.silenceWindow { return }
             await self.processTranscript(transcript, restartAfter: true)
@@ -731,13 +740,13 @@ final class TalkModeManager: NSObject {
         guard self.isListening, !self.isSpeaking, self.isPushToTalkActive else { return }
         let transcript = self.lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !transcript.isEmpty else { return }
-        let lastActivity = [self.lastHeard, self.lastAudioActivity].compactMap(\.self).max()
+        let lastActivity = [self.lastHeard, self.lastAudioActivity].compactMap { $0 }.max()
         guard let lastActivity else { return }
         if Date().timeIntervalSince(lastActivity) < self.silenceWindow { return }
         _ = await self.endPushToTalk()
     }
 
-    /// Guardrail for PTT once so we don't stay open indefinitely.
+    // Guardrail for PTT once so we don't stay open indefinitely.
     private func schedulePTTTimeout(seconds: TimeInterval) {
         guard seconds > 0 else { return }
         let nanos = UInt64(seconds * 1_000_000_000)
@@ -770,6 +779,13 @@ final class TalkModeManager: NSObject {
         GatewayDiagnostics.log("talk: process transcript chars=\(transcript.count) restartAfter=\(restartAfter)")
         await self.reloadConfig()
         let prompt = self.buildPrompt(transcript: transcript)
+        guard !prompt.isEmpty else {
+            self.statusText = "Listening"
+            if restartAfter {
+                await self.start()
+            }
+            return
+        }
         guard self.gatewayConnected, let gateway else {
             self.statusText = "Gateway not connected"
             self.logger.warning("finalize: gateway not connected")
@@ -877,9 +893,27 @@ final class TalkModeManager: NSObject {
         let interrupted = self.lastInterruptedAtSeconds
         self.lastInterruptedAtSeconds = nil
         return TalkPromptBuilder.build(
-            transcript: transcript,
+            transcript: Self.cleanedTranscript(transcript),
             interruptedAtSeconds: interrupted,
             includeVoiceDirectiveHint: false)
+    }
+
+    private nonisolated static func cleanedTranscript(_ transcript: String) -> String {
+        let lines = transcript
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { line in
+                guard !line.isEmpty else { return false }
+                let lowered = line.lowercased()
+                if lowered.hasPrefix("talk mode active") { return false }
+                if lowered.hasPrefix("take mode active") { return false }
+                if lowered.hasPrefix("assistant speech interrupted at") { return false }
+                if lowered.hasPrefix("you may optionally prefix the response with json") { return false }
+                return true
+            }
+
+        let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined
     }
 
     private enum ChatCompletionState: CustomStringConvertible {
@@ -900,6 +934,7 @@ final class TalkModeManager: NSObject {
 
     private func sendChat(_ message: String, gateway: GatewayNodeSession) async throws -> String {
         struct SendResponse: Decodable { let runId: String }
+        TalkHiddenMessageRegistry.shared.register(sessionKey: self.mainSessionKey, text: message)
         let payload: [String: Any] = [
             "sessionKey": self.mainSessionKey,
             "message": message,
@@ -925,7 +960,7 @@ final class TalkModeManager: NSObject {
         timeoutSeconds: Int = 120) async -> ChatCompletionState
     {
         let stream = await gateway.subscribeServerEvents(bufferingNewest: 200)
-        return await withTaskGroup(of: ChatCompletionState.self) { group in
+        return await withTaskGroup(of: ChatCompletionState?.self) { group in
             group.addTask { [runId] in
                 for await evt in stream {
                     if Task.isCancelled { return .timeout }
@@ -943,15 +978,19 @@ final class TalkModeManager: NSObject {
                         }
                     }
                 }
-                return .timeout
+                return nil
             }
             group.addTask {
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds) * 1_000_000_000)
                 return .timeout
             }
-            let result = await group.next() ?? .timeout
-            group.cancelAll()
-            return result
+            while let next = await group.next() {
+                if let result = next {
+                    group.cancelAll()
+                    return result
+                }
+            }
+            return .timeout
         }
     }
 
@@ -1012,9 +1051,7 @@ final class TalkModeManager: NSObject {
                 self.logger.warning("unknown voice alias \(requestedVoice ?? "?", privacy: .public)")
             }
 
-            let configuredKey = self.apiKey?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .isEmpty == false ? self.apiKey : nil
+            let configuredKey = self.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? self.apiKey : nil
             #if DEBUG
             let resolvedKey = configuredKey ?? ProcessInfo.processInfo.environment["ELEVENLABS_API_KEY"]
             #else
@@ -1101,9 +1138,7 @@ final class TalkModeManager: NSObject {
                     result = await self.mp3Player.play(stream: rawStream)
                 }
                 let duration = Date().timeIntervalSince(started)
-                self.logger
-                    .info(
-                        "elevenlabs finished=\(result.finished, privacy: .public) dur=\(duration, privacy: .public)s")
+                self.logger.info("elevenlabs stream finished=\(result.finished, privacy: .public) dur=\(duration, privacy: .public)s")
                 if !result.finished, let interruptedAt = result.interruptedAt {
                     self.lastInterruptedAtSeconds = interruptedAt
                 }
@@ -1186,9 +1221,9 @@ final class TalkModeManager: NSObject {
         return !route.outputs.contains { output in
             switch output.portType {
             case .builtInSpeaker, .builtInReceiver:
-                true
+                return true
             default:
-                false
+                return false
             }
         }
     }
@@ -1392,7 +1427,8 @@ final class TalkModeManager: NSObject {
 
     private func consumeIncrementalPrefetchedAudioIfAvailable(
         for segment: String,
-        context: IncrementalSpeechContext?) async -> IncrementalPrefetchedAudio?
+        context: IncrementalSpeechContext?
+    ) async -> IncrementalPrefetchedAudio?
     {
         guard let context else {
             self.cancelIncrementalPrefetch()
@@ -1466,8 +1502,8 @@ final class TalkModeManager: NSObject {
             guard evt.event == "agent", let payload = evt.payload else { continue }
             guard let agentEvent = try? GatewayPayloadDecoding.decode(
                 payload,
-                as: OpenClawAgentEventPayload.self)
-            else {
+                as: OpenClawAgentEventPayload.self
+            ) else {
                 continue
             }
             guard agentEvent.runId == runId, agentEvent.stream == "assistant" else { continue }
@@ -1521,9 +1557,7 @@ final class TalkModeManager: NSObject {
                 "talk output_format unsupported for local playback: \(requestedOutputFormat, privacy: .public)")
         }
 
-        let configuredKey = self.apiKey?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty == false ? self.apiKey : nil
+        let configuredKey = self.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? self.apiKey : nil
         #if DEBUG
         let resolvedKey = configuredKey ?? ProcessInfo.processInfo.environment["ELEVENLABS_API_KEY"]
         #else
@@ -1549,7 +1583,8 @@ final class TalkModeManager: NSObject {
     private func makeIncrementalTTSRequest(
         text: String,
         context: IncrementalSpeechContext,
-        outputFormat: String?) -> ElevenLabsTTSRequest
+        outputFormat: String?
+    ) -> ElevenLabsTTSRequest
     {
         ElevenLabsTTSRequest(
             text: text,
@@ -1577,7 +1612,8 @@ final class TalkModeManager: NSObject {
 
     private static func monitorStreamFailures(
         _ stream: AsyncThrowingStream<Data, Error>,
-        failureBox: StreamFailureBox) -> AsyncThrowingStream<Data, Error>
+        failureBox: StreamFailureBox
+    ) -> AsyncThrowingStream<Data, Error>
     {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -1619,7 +1655,8 @@ final class TalkModeManager: NSObject {
     private func speakIncrementalSegment(
         _ text: String,
         context preferredContext: IncrementalSpeechContext? = nil,
-        prefetchedAudio: IncrementalPrefetchedAudio? = nil) async
+        prefetchedAudio: IncrementalPrefetchedAudio? = nil
+    ) async
     {
         let context: IncrementalSpeechContext
         if let preferredContext {
@@ -1647,10 +1684,11 @@ final class TalkModeManager: NSObject {
             text: text,
             context: context,
             outputFormat: context.outputFormat)
-        let rawStream: AsyncThrowingStream<Data, Error> = if let prefetchedAudio, !prefetchedAudio.chunks.isEmpty {
-            Self.makeBufferedAudioStream(chunks: prefetchedAudio.chunks)
+        let rawStream: AsyncThrowingStream<Data, Error>
+        if let prefetchedAudio, !prefetchedAudio.chunks.isEmpty {
+            rawStream = Self.makeBufferedAudioStream(chunks: prefetchedAudio.chunks)
         } else {
-            client.streamSynthesize(voiceId: voiceId, request: request)
+            rawStream = client.streamSynthesize(voiceId: voiceId, request: request)
         }
         let playbackFormat = prefetchedAudio?.outputFormat ?? context.outputFormat
         let sampleRate = TalkTTSValidation.pcmSampleRate(from: playbackFormat)
@@ -1684,6 +1722,7 @@ final class TalkModeManager: NSObject {
             self.lastInterruptedAtSeconds = interruptedAt
         }
     }
+
 }
 
 private struct IncrementalSpeechBuffer {
@@ -1812,7 +1851,7 @@ private struct IncrementalSpeechBuffer {
     }
 
     private static func isSoftBoundary(_ ch: Character, bufferedChars: Int) -> Bool {
-        bufferedChars >= self.softBoundaryMinChars && ch.isWhitespace
+        bufferedChars >= Self.softBoundaryMinChars && ch.isWhitespace
     }
 }
 
@@ -1981,7 +2020,8 @@ extension TalkModeManager {
             let res = try await gateway.request(
                 method: "talk.config",
                 paramsJSON: "{\"includeSecrets\":true}",
-                timeoutSeconds: 8)
+                timeoutSeconds: 8
+            )
             guard let json = try JSONSerialization.jsonObject(with: res) as? [String: Any] else { return }
             guard let config = json["config"] as? [String: Any] else { return }
             let parsed = TalkModeGatewayConfigParser.parse(
@@ -2026,7 +2066,6 @@ extension TalkModeManager {
             if let interrupt = parsed.interruptOnSpeech {
                 self.interruptOnSpeech = interrupt
             }
-            self.gatewaySpeechLocaleID = parsed.speechLocaleID
             self.silenceWindow = TimeInterval(parsed.silenceTimeoutMs) / 1000
             if parsed.normalizedPayload || parsed.defaultVoiceId != nil || parsed.rawConfigApiKey != nil {
                 GatewayDiagnostics.log(
@@ -2041,21 +2080,56 @@ extension TalkModeManager {
             self.gatewayTalkDefaultModelId = nil
             self.gatewayTalkApiKeyConfigured = false
             self.gatewayTalkConfigLoaded = false
-            self.gatewaySpeechLocaleID = nil
             self.silenceWindow = TimeInterval(Self.defaultSilenceTimeoutMs) / 1000
         }
     }
 
     static func configureAudioSession() throws {
         let session = AVAudioSession.sharedInstance()
-        // Prefer `.spokenAudio` for STT; it tends to preserve speech energy better than `.voiceChat`.
-        try session.setCategory(.playAndRecord, mode: .spokenAudio, options: [
+        // For STT, `.measurement` avoids extra voice-processing/ducking that can suppress quiet speech.
+        try session.setCategory(.playAndRecord, mode: .measurement, options: [
             .allowBluetoothHFP,
             .defaultToSpeaker,
         ])
-        try? session.setPreferredSampleRate(48000)
-        try? session.setPreferredIOBufferDuration(0.02)
+        try? session.setPreferredSampleRate(48_000)
+        try? session.setPreferredIOBufferDuration(0.01)
         try session.setActive(true, options: [])
+    }
+
+    private nonisolated static func makeSpeechRecognizer() -> SFSpeechRecognizer? {
+        for identifier in self.preferredSpeechLocaleIdentifiers() {
+            if let recognizer = SFSpeechRecognizer(locale: Locale(identifier: identifier)),
+               recognizer.isAvailable
+            {
+                return recognizer
+            }
+        }
+        return SFSpeechRecognizer()
+    }
+
+    private nonisolated static func preferredSpeechLocaleIdentifiers() -> [String] {
+        var identifiers: [String] = []
+        for raw in Locale.preferredLanguages {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !identifiers.contains(trimmed) {
+                identifiers.append(trimmed)
+            }
+
+            let locale = Locale(identifier: trimmed)
+            if let languageCode = locale.language.languageCode?.identifier,
+               !languageCode.isEmpty,
+               !identifiers.contains(languageCode)
+            {
+                identifiers.append(languageCode)
+            }
+        }
+
+        let current = Locale.current.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !current.isEmpty, !identifiers.contains(current) {
+            identifiers.append(current)
+        }
+
+        return identifiers
     }
 
     private static func describeAudioSession() -> String {
@@ -2094,19 +2168,19 @@ private final class AudioTapDiagnostics: @unchecked Sendable {
         var shouldLog = false
         var shouldEmitLevel = false
         var count = 0
-        self.lock.lock()
-        self.bufferCount += 1
-        count = self.bufferCount
+        lock.lock()
+        bufferCount += 1
+        count = bufferCount
         let now = Date()
-        if now.timeIntervalSince(self.lastLoggedAt) >= 1.0 {
-            self.lastLoggedAt = now
+        if now.timeIntervalSince(lastLoggedAt) >= 1.0 {
+            lastLoggedAt = now
             shouldLog = true
         }
-        if now.timeIntervalSince(self.lastLevelEmitAt) >= 0.12 {
-            self.lastLevelEmitAt = now
+        if now.timeIntervalSince(lastLevelEmitAt) >= 0.12 {
+            lastLevelEmitAt = now
             shouldEmitLevel = true
         }
-        self.lock.unlock()
+        lock.unlock()
 
         let rate = buffer.format.sampleRate
         let ch = buffer.format.channelCount
@@ -2126,12 +2200,12 @@ private final class AudioTapDiagnostics: @unchecked Sendable {
         }
 
         let resolvedRms = rms ?? 0
-        self.lock.lock()
-        self.lastRms = resolvedRms
-        if resolvedRms > self.maxRmsWindow { self.maxRmsWindow = resolvedRms }
-        let maxRms = self.maxRmsWindow
-        if shouldLog { self.maxRmsWindow = 0 }
-        self.lock.unlock()
+        lock.lock()
+        lastRms = resolvedRms
+        if resolvedRms > maxRmsWindow { maxRmsWindow = resolvedRms }
+        let maxRms = maxRmsWindow
+        if shouldLog { maxRmsWindow = 0 }
+        lock.unlock()
 
         if shouldEmitLevel, let onLevel {
             onLevel(resolvedRms)
@@ -2139,8 +2213,9 @@ private final class AudioTapDiagnostics: @unchecked Sendable {
 
         guard shouldLog else { return }
         GatewayDiagnostics.log(
-            "\(self.label) mic: buffers=\(count) frames=\(frames) rate=\(Int(rate))Hz ch=\(ch) "
-                + "rms=\(String(format: "%.4f", resolvedRms)) max=\(String(format: "%.4f", maxRms))")
+            "\(label) mic: buffers=\(count) frames=\(frames) rate=\(Int(rate))Hz ch=\(ch) "
+                + "rms=\(String(format: "%.4f", resolvedRms)) max=\(String(format: "%.4f", maxRms))"
+        )
     }
 }
 

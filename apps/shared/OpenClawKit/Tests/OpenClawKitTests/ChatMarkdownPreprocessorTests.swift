@@ -164,6 +164,37 @@ struct ChatMarkdownPreprocessorTests {
         #expect(result.cleaned == "User-visible text")
     }
 
+    @Test func stripsAppendedSystemEventSuffixFromUserText() {
+        let markdown = """
+        磁盘使用率怎么样？
+        System (untrusted): [2026-04-22 12:32:39 GMT+8] Context compacted before retry.
+        """
+
+        let result = ChatMarkdownPreprocessor.preprocess(markdown: markdown)
+
+        #expect(result.cleaned == "磁盘使用率怎么样？")
+    }
+
+    @Test func stripsInlineAppendedSystemEventSuffixFromUserText() {
+        let markdown =
+            "磁盘使用率怎么样？ Assistant (untrusted): [2026-04-22 12:32:39 GMT+8] Fallback model selected."
+
+        let result = ChatMarkdownPreprocessor.preprocess(markdown: markdown)
+
+        #expect(result.cleaned == "磁盘使用率怎么样？")
+    }
+
+    @Test func stripsInternalEventSuffixFromUserText() {
+        let markdown = """
+        继续
+        Internal (untrusted): [2026-04-22 12:32:39 GMT+8] Routed through recovery path.
+        """
+
+        let result = ChatMarkdownPreprocessor.preprocess(markdown: markdown)
+
+        #expect(result.cleaned == "继续")
+    }
+
     @Test func preservesUntrustedContextHeaderWhenItIsUserContent() {
         let markdown = """
         User-visible text

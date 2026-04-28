@@ -5,17 +5,17 @@ enum GatewayStatusBuilder {
     @MainActor
     static func build(appModel: NodeAppModel) -> StatusPill.GatewayState {
         self.build(
-            gatewayServerName: appModel.gatewayServerName,
+            isGatewayConnected: appModel.isGatewayConnected,
             lastGatewayProblem: appModel.lastGatewayProblem,
             gatewayStatusText: appModel.gatewayStatusText)
     }
 
     static func build(
-        gatewayServerName: String?,
+        isGatewayConnected: Bool,
         lastGatewayProblem: GatewayConnectionProblem?,
         gatewayStatusText: String) -> StatusPill.GatewayState
     {
-        if gatewayServerName != nil { return .connected }
+        if isGatewayConnected { return .connected }
         if let lastGatewayProblem, lastGatewayProblem.pauseReconnect { return .error }
 
         let text = gatewayStatusText.trimmingCharacters(in: .whitespacesAndNewlines)

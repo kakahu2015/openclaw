@@ -1,6 +1,6 @@
+import OpenClawKit
 import Foundation
 import Observation
-import OpenClawKit
 import OSLog
 import UniformTypeIdentifiers
 
@@ -12,11 +12,179 @@ import UIKit
 
 private let chatUILogger = Logger(subsystem: "ai.openclaw", category: "OpenClawChatUI")
 
+private struct ChatMessageStore {
+    var messages: [OpenClawChatMessage] = []
+    var streamingAssistantText: String?
+    var sessionId: String?
+    private(set) var messagesVersion: UInt64 = 0
+
+    mutating func setMessages(_ messages: [OpenClawChatMessage]) {
+        self.messages = messages
+        self.messagesVersion &+= 1
+    }
+
+    mutating func appendLocalMessage(
+        _ message: OpenClawChatMessage,
+        trim: ([OpenClawChatMessage]) -> [OpenClawChatMessage],
+        dedupe: ([OpenClawChatMessage]) -> [OpenClawChatMessage])
+    {
+        self.messages = trim(dedupe(self.messages + [message]))
+        self.messagesVersion &+= 1
+    }
+
+    mutating func replaceMessage(
+        id: UUID,
+        with message: OpenClawChatMessage,
+        trim: ([OpenClawChatMessage]) -> [OpenClawChatMessage],
+        dedupe: ([OpenClawChatMessage]) -> [OpenClawChatMessage])
+    {
+        guard let index = self.messages.firstIndex(where: { $0.id == id }) else { return }
+        self.messages[index] = message
+        self.messages = trim(dedupe(self.messages))
+        self.messagesVersion &+= 1
+    }
+
+    mutating func applyStreamingText(_ text: String?) -> Bool {
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = (trimmed?.isEmpty == false) ? trimmed : nil
+        guard self.streamingAssistantText != next else { return false }
+        self.streamingAssistantText = next
+        return true
+    }
+
+    mutating func clearStreaming() {
+        self.streamingAssistantText = nil
+    }
+
+    mutating func clearSession() {
+        self.messages = []
+        self.streamingAssistantText = nil
+        self.sessionId = nil
+        self.messagesVersion &+= 1
+    }
+}
+
+private struct ChatRunStore {
+    var pendingRuns = Set<String>()
+    var replaceMessagesOnRunRefresh = Set<String>()
+
+    var pendingRunCount: Int {
+        self.pendingRuns.count
+    }
+
+    mutating func insert(_ runId: String) {
+        self.pendingRuns.insert(runId)
+    }
+
+    mutating func contains(_ runId: String) -> Bool {
+        self.pendingRuns.contains(runId)
+    }
+
+    mutating func remove(_ runId: String) {
+        self.pendingRuns.remove(runId)
+    }
+
+    mutating func removeAll() {
+        self.pendingRuns.removeAll()
+    }
+
+    mutating func trackReplaceOnRefresh(_ runId: String) {
+        self.replaceMessagesOnRunRefresh.insert(runId)
+    }
+
+    mutating func transferReplaceTracking(from previousRunId: String, to nextRunId: String) {
+        guard self.replaceMessagesOnRunRefresh.remove(previousRunId) != nil else {
+            return
+        }
+        self.replaceMessagesOnRunRefresh.insert(nextRunId)
+    }
+
+    mutating func clearReplaceTracking(_ runId: String) {
+        self.replaceMessagesOnRunRefresh.remove(runId)
+    }
+
+    mutating func consumeReplaceTracking(_ runId: String?) -> Bool {
+        guard let runId else { return false }
+        return self.replaceMessagesOnRunRefresh.remove(runId) != nil
+    }
+}
+
+private struct ChatToolStore {
+    var pendingToolCallsById: [String: OpenClawChatPendingToolCall] = [:]
+
+    var pendingToolCalls: [OpenClawChatPendingToolCall] {
+        self.pendingToolCallsById.values.sorted { ($0.startedAt ?? 0) < ($1.startedAt ?? 0) }
+    }
+
+    mutating func clear() {
+        self.pendingToolCallsById.removeAll()
+    }
+
+    mutating func start(
+        toolCallId: String,
+        name: String,
+        args: AnyCodable?,
+        startedAt: Double,
+        phase: String? = "start",
+        statusText: String? = nil,
+        isError: Bool? = nil)
+    {
+        self.pendingToolCallsById[toolCallId] = OpenClawChatPendingToolCall(
+            toolCallId: toolCallId,
+            name: name,
+            args: args,
+            startedAt: startedAt,
+            phase: phase,
+            statusText: statusText,
+            isError: isError)
+    }
+
+    mutating func update(
+        toolCallId: String,
+        name: String,
+        args: AnyCodable?,
+        startedAt: Double?,
+        phase: String?,
+        statusText: String?,
+        isError: Bool?)
+    {
+        let existing = self.pendingToolCallsById[toolCallId]
+        self.pendingToolCallsById[toolCallId] = OpenClawChatPendingToolCall(
+            toolCallId: toolCallId,
+            name: name,
+            args: args ?? existing?.args,
+            startedAt: startedAt ?? existing?.startedAt,
+            phase: phase ?? existing?.phase,
+            statusText: statusText ?? existing?.statusText,
+            isError: isError ?? existing?.isError)
+    }
+
+    mutating func finish(toolCallId: String) {
+        self.pendingToolCallsById[toolCallId] = nil
+    }
+}
+
+private struct PendingSendDraft {
+    let fingerprint: String
+    let runId: String
+    let draftInput: String
+    let draftAttachments: [OpenClawPendingAttachment]
+    let messageText: String
+    let thinkingLevel: String
+    let encodedAttachments: [OpenClawChatAttachmentPayload]
+}
+
 @MainActor
 @Observable
-// swiftlint:disable:next type_body_length
 public final class OpenClawChatViewModel {
     public static let defaultModelSelectionID = "__default__"
+    public static let minimumRetainedMessages = 10
+    public static let defaultMaxRetainedMessages = 120
+    public static let retainedMessagesLimitStorageKey = "chat.retainedMessagesLimit"
+
+    public static func normalizeRetainedMessagesLimit(_ limit: Int) -> Int {
+        return min(max(limit, Self.minimumRetainedMessages), Self.defaultMaxRetainedMessages)
+    }
 
     public private(set) var messages: [OpenClawChatMessage] = []
     public var input: String = ""
@@ -37,18 +205,33 @@ public final class OpenClawChatViewModel {
     public private(set) var pendingToolCalls: [OpenClawChatPendingToolCall] = []
     public private(set) var sessions: [OpenClawChatSessionEntry] = []
     private let transport: any OpenClawChatTransport
+    private let preferredSessionDisplayName: String?
+    private let preferredSessionDisplayNameKey: String
     private var sessionDefaults: OpenClawChatSessionsDefaults?
     private let prefersExplicitThinkingLevel: Bool
     private let onThinkingLevelChanged: (@MainActor @Sendable (String) -> Void)?
 
     @ObservationIgnored
     private nonisolated(unsafe) var eventTask: Task<Void, Never>?
-    private var pendingRuns = Set<String>() {
-        didSet { self.pendingRunCount = self.pendingRuns.count }
-    }
+    private var messageStore = ChatMessageStore()
+    private var runStore = ChatRunStore()
+    private var toolStore = ChatToolStore()
 
     @ObservationIgnored
     private nonisolated(unsafe) var pendingRunTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored
+    private nonisolated(unsafe) var pendingHistoryRetryTask: Task<Void, Never>?
+    @ObservationIgnored
+    private nonisolated(unsafe) var pendingStreamingAssistantTextTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var bufferedStreamingAssistantText: String?
+    @ObservationIgnored
+    private nonisolated(unsafe) var pendingPublishedChatStateTask: Task<Void, Never>?
+    @ObservationIgnored
+    private nonisolated(unsafe) var pendingToolStatePublishTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var pendingSendDraft: PendingSendDraft?
+    private var nextHistorySyncRequestID: UInt64 = 0
     private let pendingRunTimeoutMs: UInt64 = 120_000
     // Session switches can overlap in-flight picker patches, so stale completions
     // must compare against the latest request and latest desired value for that session.
@@ -61,27 +244,36 @@ public final class OpenClawChatViewModel {
     private var nextThinkingSelectionRequestID: UInt64 = 0
     private var latestThinkingSelectionRequestIDsBySession: [String: UInt64] = [:]
     private var latestThinkingLevelsBySession: [String: String] = [:]
-    private var isCompacting = false
-    private var lastCompactAt: Date?
-    private let compactCooldown: TimeInterval = 60
 
-    private var pendingToolCallsById: [String: OpenClawChatPendingToolCall] = [:] {
-        didSet {
-            self.pendingToolCalls = self.pendingToolCallsById.values
-                .sorted { ($0.startedAt ?? 0) < ($1.startedAt ?? 0) }
-        }
-    }
+    private static let maxCachedToolResultDetails = 24
+    private var toolResultDetailCache: [String: String] = [:]
+    private var toolResultDetailCacheOrder: [String] = []
+    private var cachedModelDisplayLookup: [String: String] = [:]
+    private var cachedModelDisplayLookupChoices: [OpenClawChatModelChoice] = []
+
+    private let maxRetainedMessages: Int
 
     private var lastHealthPollAt: Date?
+    private var publishedMessagesVersion: UInt64 = 0
+    private var lastStreamingAssistantPublishAt: Date?
+    private let streamingAssistantPublishInterval: TimeInterval = 0.12
 
     public init(
         sessionKey: String,
         transport: any OpenClawChatTransport,
         initialThinkingLevel: String? = nil,
-        onThinkingLevelChanged: (@MainActor @Sendable (String) -> Void)? = nil)
+        onThinkingLevelChanged: (@MainActor @Sendable (String) -> Void)? = nil,
+        preferredSessionDisplayName: String? = nil,
+        maxRetainedMessages: Int = OpenClawChatViewModel.defaultMaxRetainedMessages)
     {
         self.sessionKey = sessionKey
         self.transport = transport
+        let trimmedPreferredSessionDisplayName = preferredSessionDisplayName?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.preferredSessionDisplayName =
+            (trimmedPreferredSessionDisplayName?.isEmpty == false) ? trimmedPreferredSessionDisplayName : nil
+        self.preferredSessionDisplayNameKey = sessionKey
+        self.maxRetainedMessages = Self.normalizeRetainedMessagesLimit(maxRetainedMessages)
         let normalizedThinkingLevel = Self.normalizedThinkingLevel(initialThinkingLevel)
         self.thinkingLevel = normalizedThinkingLevel ?? "off"
         self.prefersExplicitThinkingLevel = normalizedThinkingLevel != nil
@@ -99,13 +291,118 @@ public final class OpenClawChatViewModel {
         }
     }
 
+    private func syncPublishedChatState() {
+        self.pendingPublishedChatStateTask?.cancel()
+        self.pendingPublishedChatStateTask = Task { [weak self] in
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.pendingPublishedChatStateTask = nil
+                self.applyPublishedChatStateIfNeeded()
+            }
+        }
+    }
+
+    private func applyPublishedChatStateIfNeeded() {
+        let nextMessagesVersion = self.messageStore.messagesVersion
+        if self.publishedMessagesVersion != nextMessagesVersion {
+            self.publishedMessagesVersion = nextMessagesVersion
+            self.messages = self.messageStore.messages
+        }
+
+        let nextStreamingAssistantText = self.messageStore.streamingAssistantText
+        if self.streamingAssistantText != nextStreamingAssistantText {
+            self.streamingAssistantText = nextStreamingAssistantText
+        }
+
+        let nextSessionId = self.messageStore.sessionId
+        if self.sessionId != nextSessionId {
+            self.sessionId = nextSessionId
+        }
+
+        let nextPendingRunCount = self.runStore.pendingRunCount
+        if self.pendingRunCount != nextPendingRunCount {
+            self.pendingRunCount = nextPendingRunCount
+        }
+
+        let nextPendingToolCalls = self.toolStore.pendingToolCalls
+        if self.pendingToolCalls != nextPendingToolCalls {
+            self.pendingToolCalls = nextPendingToolCalls
+        }
+    }
+
+    private func setStreamingAssistantText(_ text: String?) {
+        let trimmed = text.map(ChatTextSafety.sanitizeStreamingText)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = (trimmed?.isEmpty == false) ? trimmed : nil
+
+        guard let next else {
+            self.clearStreamingAssistantText()
+            return
+        }
+
+        if self.messageStore.streamingAssistantText == next,
+           self.pendingStreamingAssistantTextTask == nil
+        {
+            return
+        }
+
+        self.bufferedStreamingAssistantText = next
+        self.scheduleStreamingAssistantTextPublishIfNeeded()
+    }
+
+    private func scheduleStreamingAssistantTextPublishIfNeeded() {
+        guard self.pendingStreamingAssistantTextTask == nil else { return }
+        let now = Date()
+        let elapsed = self.lastStreamingAssistantPublishAt.map { now.timeIntervalSince($0) } ?? self.streamingAssistantPublishInterval
+        let delay = max(0, self.streamingAssistantPublishInterval - elapsed)
+        let delayNanoseconds = UInt64(delay * 1_000_000_000)
+
+        self.pendingStreamingAssistantTextTask = Task { [weak self] in
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.pendingStreamingAssistantTextTask = nil
+                let next = self.bufferedStreamingAssistantText
+                self.bufferedStreamingAssistantText = nil
+                self.lastStreamingAssistantPublishAt = Date()
+                if self.messageStore.applyStreamingText(next) {
+                    self.syncPublishedChatState()
+                }
+                if self.bufferedStreamingAssistantText != nil {
+                    self.scheduleStreamingAssistantTextPublishIfNeeded()
+                }
+            }
+        }
+    }
+
+    private func clearStreamingAssistantText() {
+        self.pendingStreamingAssistantTextTask?.cancel()
+        self.pendingStreamingAssistantTextTask = nil
+        self.bufferedStreamingAssistantText = nil
+        if self.messageStore.applyStreamingText(nil) {
+            self.syncPublishedChatState()
+        }
+    }
+
     deinit {
         self.eventTask?.cancel()
+        self.pendingHistoryRetryTask?.cancel()
+        self.pendingStreamingAssistantTextTask?.cancel()
+        self.pendingPublishedChatStateTask?.cancel()
+        self.pendingToolStatePublishTask?.cancel()
         for (_, task) in self.pendingRunTimeoutTasks {
             task.cancel()
         }
     }
 
+}
+
+private extension OpenClawChatViewModel {
     public func load() {
         Task { await self.bootstrap() }
     }
@@ -132,6 +429,25 @@ public final class OpenClawChatViewModel {
 
     public func selectThinkingLevel(_ level: String) {
         Task { await self.performSelectThinkingLevel(level) }
+    }
+
+    public func sendThinkingCommand(level: String) {
+        let normalized = level.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return }
+
+        self.thinkingLevel = normalized
+        self.onThinkingLevelChanged?(normalized)
+
+        let previousInput = self.input
+        let previousAttachments = self.attachments
+        self.input = "/think \(normalized)"
+        self.attachments = []
+
+        Task {
+            await self.performSend()
+            self.input = previousInput
+            self.attachments = previousAttachments
+        }
     }
 
     public func selectModel(_ selectionID: String) {
@@ -192,14 +508,49 @@ public final class OpenClawChatViewModel {
     }
 
     public var defaultModelLabel: String {
-        guard let defaultModelID = self.normalizedModelSelectionID(self.sessionDefaults?.model) else {
-            return "Default"
+        guard let defaultModelID = self.resolvedDefaultModelSelectionID
+        else {
+            return "Default model"
         }
-        return "Default: \(self.modelLabel(for: defaultModelID))"
+        return "Default (\(self.modelLabel(for: defaultModelID)))"
+    }
+
+    public var resolvedDefaultModelSelectionID: String? {
+        self.normalizedModelSelectionID(
+            self.sessionDefaults?.model,
+            provider: self.sessionDefaults?.modelProvider)
+    }
+
+    public var resolvedCurrentModelSelectionID: String? {
+        let currentSession = self.activeSessionEntry
+        return self.normalizedModelSelectionID(
+            currentSession?.model,
+            provider: currentSession?.modelProvider)
+    }
+
+    public var resolvedDisplayedModelSelectionID: String? {
+        if let overrideSelectionID = self.cachedModelOverrideSelectionID(for: self.sessionKey) {
+            return overrideSelectionID
+        }
+        return self.resolvedCurrentModelSelectionID
     }
 
     public func addAttachments(urls: [URL]) {
         Task { await self.loadAttachments(urls: urls) }
+    }
+
+    public func requestToolResultDetail(toolCallId: String) async -> String? {
+        let trimmed = toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let cached = self.toolResultDetailCache[trimmed] {
+            return cached
+        }
+        if let detail = Self.findToolResultDetail(in: self.messageStore.messages, toolCallId: trimmed) {
+            self.cacheToolResultDetail(detail, for: trimmed)
+            return detail
+        }
+
+        return nil
     }
 
     public func addImageAttachment(data: Data, fileName: String, mimeType: String) {
@@ -215,29 +566,49 @@ public final class OpenClawChatViewModel {
         return !self.isSending && self.pendingRunCount == 0 && (!trimmed.isEmpty || !self.attachments.isEmpty)
     }
 
+    public var currentSessionDisplayName: String {
+        if Self.matchesCurrentSessionKey(incoming: self.sessionKey, current: self.preferredSessionDisplayNameKey),
+           let preferredSessionDisplayName
+        {
+            return preferredSessionDisplayName
+        }
+
+        let trimmed = self.activeSessionEntry?.displayName?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? self.sessionKey : trimmed
+    }
+
     // MARK: - Internals
 
     private func bootstrap() async {
+        let requestID = self.beginHistorySyncRequest()
         self.isLoading = true
         self.errorText = nil
         self.healthOK = false
-        self.clearPendingRuns(reason: nil)
-        self.pendingToolCallsById = [:]
-        self.streamingAssistantText = nil
-        self.sessionId = nil
-        defer { self.isLoading = false }
+        self.clearToolResultDetailCache()
+        defer {
+            if self.isCurrentHistorySyncRequest(requestID) {
+                self.isLoading = false
+            }
+        }
         do {
             do {
                 try await self.transport.setActiveSessionKey(self.sessionKey)
             } catch {
-                // Best-effort only; history/send/health still work without push events.
+                // Best-effort only; send/health still work without push events.
             }
 
             let payload = try await self.transport.requestHistory(sessionKey: self.sessionKey)
-            self.messages = Self.reconcileMessageIDs(
-                previous: self.messages,
-                incoming: Self.decodeMessages(payload.messages ?? []))
-            self.sessionId = payload.sessionId
+            guard self.isCurrentHistorySyncRequest(requestID) else { return }
+            let messages = Self.decodeMessages(payload.messages ?? []).filter {
+                self.visibleMessage($0, sessionKey: payload.sessionKey) != nil
+            }
+            self.messageStore.setMessages(self.trimRetainedMessages(messages))
+            self.messageStore.sessionId = payload.sessionId
+            self.clearPendingRuns(reason: nil)
+            self.toolStore.clear()
+            self.clearStreamingAssistantText()
+            self.syncPublishedChatState()
             if !self.prefersExplicitThinkingLevel,
                let level = Self.normalizedThinkingLevel(payload.thinkingLevel)
             {
@@ -248,198 +619,27 @@ public final class OpenClawChatViewModel {
             await self.fetchModels()
             self.errorText = nil
         } catch {
+            guard self.isCurrentHistorySyncRequest(requestID) else { return }
             self.errorText = error.localizedDescription
             chatUILogger.error("bootstrap failed \(error.localizedDescription, privacy: .public)")
         }
     }
 
+    private static func decodeChatEventMessage(_ raw: AnyCodable?) -> OpenClawChatMessage? {
+        guard let raw,
+              let decoded = try? ChatPayloadDecoding.decode(raw, as: OpenClawChatMessage.self)
+        else {
+            return nil
+        }
+        return ChatTextSafety.sanitizeInboundMessage(decoded)
+    }
+
     private static func decodeMessages(_ raw: [AnyCodable]) -> [OpenClawChatMessage] {
         let decoded = raw.compactMap { item in
             (try? ChatPayloadDecoding.decode(item, as: OpenClawChatMessage.self))
-                .map { Self.stripInboundMetadata(from: $0) }
+                .map(ChatTextSafety.sanitizeInboundMessage)
         }
         return Self.dedupeMessages(decoded)
-    }
-
-    private static func stripInboundMetadata(from message: OpenClawChatMessage) -> OpenClawChatMessage {
-        guard message.role.lowercased() == "user" else {
-            return message
-        }
-
-        let sanitizedContent = message.content.map { content -> OpenClawChatMessageContent in
-            guard let text = content.text else { return content }
-            let cleaned = ChatMarkdownPreprocessor.preprocess(markdown: text).cleaned
-            return OpenClawChatMessageContent(
-                type: content.type,
-                text: cleaned,
-                thinking: content.thinking,
-                thinkingSignature: content.thinkingSignature,
-                mimeType: content.mimeType,
-                fileName: content.fileName,
-                content: content.content,
-                id: content.id,
-                name: content.name,
-                arguments: content.arguments)
-        }
-
-        return OpenClawChatMessage(
-            id: message.id,
-            role: message.role,
-            content: sanitizedContent,
-            timestamp: message.timestamp,
-            toolCallId: message.toolCallId,
-            toolName: message.toolName,
-            usage: message.usage,
-            stopReason: message.stopReason)
-    }
-
-    private static func messageContentFingerprint(for message: OpenClawChatMessage) -> String {
-        message.content.map { item in
-            let type = (item.type ?? "text").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let text = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let id = (item.id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = (item.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let fileName = (item.fileName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return [type, text, id, name, fileName].joined(separator: "\\u{001F}")
-        }.joined(separator: "\\u{001E}")
-    }
-
-    private static func messageIdentityKey(for message: OpenClawChatMessage) -> String? {
-        let role = message.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !role.isEmpty else { return nil }
-
-        let timestamp: String = {
-            guard let value = message.timestamp, value.isFinite else { return "" }
-            return String(format: "%.3f", value)
-        }()
-
-        let contentFingerprint = Self.messageContentFingerprint(for: message)
-        let toolCallId = (message.toolCallId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let toolName = (message.toolName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if timestamp.isEmpty, contentFingerprint.isEmpty, toolCallId.isEmpty, toolName.isEmpty {
-            return nil
-        }
-        return [role, timestamp, toolCallId, toolName, contentFingerprint].joined(separator: "|")
-    }
-
-    private static func userRefreshIdentityKey(for message: OpenClawChatMessage) -> String? {
-        let role = message.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard role == "user" else { return nil }
-
-        let contentFingerprint = Self.messageContentFingerprint(for: message)
-        let toolCallId = (message.toolCallId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let toolName = (message.toolName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if contentFingerprint.isEmpty, toolCallId.isEmpty, toolName.isEmpty {
-            return nil
-        }
-        return [role, toolCallId, toolName, contentFingerprint].joined(separator: "|")
-    }
-
-    private static func reconcileMessageIDs(
-        previous: [OpenClawChatMessage],
-        incoming: [OpenClawChatMessage]) -> [OpenClawChatMessage]
-    {
-        guard !previous.isEmpty, !incoming.isEmpty else { return incoming }
-
-        var idsByKey: [String: [UUID]] = [:]
-        for message in previous {
-            guard let key = Self.messageIdentityKey(for: message) else { continue }
-            idsByKey[key, default: []].append(message.id)
-        }
-
-        return incoming.map { message in
-            guard let key = Self.messageIdentityKey(for: message),
-                  var ids = idsByKey[key],
-                  let reusedId = ids.first
-            else {
-                return message
-            }
-            ids.removeFirst()
-            if ids.isEmpty {
-                idsByKey.removeValue(forKey: key)
-            } else {
-                idsByKey[key] = ids
-            }
-            guard reusedId != message.id else { return message }
-            return OpenClawChatMessage(
-                id: reusedId,
-                role: message.role,
-                content: message.content,
-                timestamp: message.timestamp,
-                toolCallId: message.toolCallId,
-                toolName: message.toolName,
-                usage: message.usage,
-                stopReason: message.stopReason)
-        }
-    }
-
-    private static func reconcileRunRefreshMessages(
-        previous: [OpenClawChatMessage],
-        incoming: [OpenClawChatMessage]) -> [OpenClawChatMessage]
-    {
-        guard !previous.isEmpty else { return incoming }
-        guard !incoming.isEmpty else { return previous }
-
-        func countKeys(_ keys: [String]) -> [String: Int] {
-            keys.reduce(into: [:]) { counts, key in
-                counts[key, default: 0] += 1
-            }
-        }
-
-        var reconciled = Self.reconcileMessageIDs(previous: previous, incoming: incoming)
-        let incomingIdentityKeys = Set(reconciled.compactMap(Self.messageIdentityKey(for:)))
-        var remainingIncomingUserRefreshCounts = countKeys(
-            reconciled.compactMap(Self.userRefreshIdentityKey(for:)))
-
-        var lastMatchedPreviousIndex: Int?
-        for (index, message) in previous.enumerated() {
-            if let key = Self.messageIdentityKey(for: message),
-               incomingIdentityKeys.contains(key)
-            {
-                lastMatchedPreviousIndex = index
-                continue
-            }
-            if let userKey = Self.userRefreshIdentityKey(for: message),
-               let remaining = remainingIncomingUserRefreshCounts[userKey],
-               remaining > 0
-            {
-                remainingIncomingUserRefreshCounts[userKey] = remaining - 1
-                lastMatchedPreviousIndex = index
-            }
-        }
-
-        let trailingUserMessages = (lastMatchedPreviousIndex != nil
-            ? previous.suffix(from: previous.index(after: lastMatchedPreviousIndex!))
-            : ArraySlice(previous))
-            .filter { message in
-                guard message.role.lowercased() == "user" else { return false }
-                guard let key = Self.userRefreshIdentityKey(for: message) else { return false }
-                let remaining = remainingIncomingUserRefreshCounts[key] ?? 0
-                if remaining > 0 {
-                    remainingIncomingUserRefreshCounts[key] = remaining - 1
-                    return false
-                }
-                return true
-            }
-
-        guard !trailingUserMessages.isEmpty else {
-            return reconciled
-        }
-
-        for message in trailingUserMessages {
-            guard let messageTimestamp = message.timestamp else {
-                reconciled.append(message)
-                continue
-            }
-
-            let insertIndex = reconciled.firstIndex { existing in
-                guard let existingTimestamp = existing.timestamp else { return false }
-                return existingTimestamp > messageTimestamp
-            } ?? reconciled.endIndex
-            reconciled.insert(message, at: insertIndex)
-        }
-
-        return Self.dedupeMessages(reconciled)
     }
 
     private static func dedupeMessages(_ messages: [OpenClawChatMessage]) -> [OpenClawChatMessage] {
@@ -460,6 +660,114 @@ public final class OpenClawChatViewModel {
         return result
     }
 
+    private func trimRetainedMessages(_ messages: [OpenClawChatMessage]) -> [OpenClawChatMessage] {
+        guard messages.count > self.maxRetainedMessages else {
+            return messages
+        }
+        return Array(messages.suffix(self.maxRetainedMessages))
+    }
+
+    private func appendLocalMessage(_ message: OpenClawChatMessage) {
+        self.messageStore.appendLocalMessage(message, trim: self.trimRetainedMessages, dedupe: Self.dedupeMessages)
+        self.cacheToolResultDetails(in: message)
+        self.syncPublishedChatState()
+    }
+
+    private func upsertRealtimeToolCallMessage(
+        toolCallId: String,
+        name: String,
+        args: AnyCodable?,
+        timestamp: Double,
+        finished: Bool)
+    {
+        let normalizedToolCallId = toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedToolCallId.isEmpty else { return }
+
+        if let existing = self.messageStore.messages.last(where: { message in
+            message.toolCallId == normalizedToolCallId &&
+                message.content.contains { content in
+                    let kind = (content.type ?? "").lowercased()
+                    return ["toolcall", "tool_call", "tooluse", "tool_use"].contains(kind)
+                }
+        }) {
+            guard finished else { return }
+            let alreadyHasResult = existing.content.contains { content in
+                let kind = (content.type ?? "").lowercased()
+                return (kind == "toolresult" || kind == "tool_result") && content.id == normalizedToolCallId
+            }
+            guard !alreadyHasResult else { return }
+
+            var updatedContent = existing.content
+            updatedContent.append(
+                OpenClawChatMessageContent(
+                    type: "tool_result",
+                    text: nil,
+                    thinking: nil,
+                    thinkingSignature: nil,
+                    mimeType: nil,
+                    fileName: nil,
+                    content: nil,
+                    id: normalizedToolCallId,
+                    name: name,
+                    arguments: nil))
+
+            self.messageStore.replaceMessage(
+                id: existing.id,
+                with: OpenClawChatMessage(
+                    id: existing.id,
+                    role: existing.role,
+                    content: updatedContent,
+                    timestamp: existing.timestamp ?? timestamp,
+                    toolCallId: existing.toolCallId,
+                    toolName: existing.toolName ?? name,
+                    usage: existing.usage,
+                    stopReason: existing.stopReason),
+                trim: self.trimRetainedMessages,
+                dedupe: Self.dedupeMessages)
+            self.cacheToolResultDetails(in: self.messageStore.messages)
+            self.syncPublishedChatState()
+            return
+        }
+
+        var content: [OpenClawChatMessageContent] = [
+            OpenClawChatMessageContent(
+                type: "toolCall",
+                text: nil,
+                thinking: nil,
+                thinkingSignature: nil,
+                mimeType: nil,
+                fileName: nil,
+                content: nil,
+                id: normalizedToolCallId,
+                name: name,
+                arguments: args),
+        ]
+
+        if finished {
+            content.append(
+                OpenClawChatMessageContent(
+                    type: "tool_result",
+                    text: nil,
+                    thinking: nil,
+                    thinkingSignature: nil,
+                    mimeType: nil,
+                    fileName: nil,
+                    content: nil,
+                    id: normalizedToolCallId,
+                    name: name,
+                    arguments: nil))
+        }
+
+        self.appendLocalMessage(
+            OpenClawChatMessage(
+                id: UUID(),
+                role: "assistant",
+                content: content,
+                timestamp: timestamp,
+                toolCallId: normalizedToolCallId,
+                toolName: name))
+    }
+
     private static func dedupeKey(for message: OpenClawChatMessage) -> String? {
         guard let timestamp = message.timestamp else { return nil }
         let text = message.content.compactMap(\.text).joined(separator: "\n")
@@ -468,117 +776,242 @@ public final class OpenClawChatViewModel {
         return "\(message.role)|\(timestamp)|\(text)"
     }
 
-    private static let resetTriggers: Set<String> = ["/new", "/reset", "/clear"]
-    private static let compactTriggers: Set<String> = ["/compact"]
+    private static func isSessionResetCommand(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return false }
+        guard let command = trimmed.split(whereSeparator: \.isWhitespace).first else { return false }
+        switch command.lowercased() {
+        case "/new", "/reset", "/rest":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func findToolResultDetail(in messages: [OpenClawChatMessage], toolCallId: String) -> String? {
+        for message in messages.reversed() {
+            if message.toolCallId == toolCallId {
+                let detail = message.content.compactMap(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !detail.isEmpty {
+                    return detail
+                }
+            }
+
+            for content in message.content.reversed() {
+                let kind = (content.type ?? "").lowercased()
+                guard kind == "toolresult" || kind == "tool_result" else { continue }
+                guard content.id == toolCallId else { continue }
+                let detail = (content.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !detail.isEmpty {
+                    return detail
+                }
+            }
+        }
+        return nil
+    }
 
     private func performSend() async {
+        chatUILogger.debug("performSend called, input='\(self.input)', isSending=\(self.isSending), pendingRunCount=\(self.pendingRunCount)")
         guard !self.isSending else { return }
         let trimmed = self.input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !self.attachments.isEmpty else { return }
 
-        if Self.resetTriggers.contains(trimmed.lowercased()) {
-            self.input = ""
-            await self.performReset()
-            return
-        }
-        if Self.compactTriggers.contains(trimmed.lowercased()) {
-            self.input = ""
-            await self.performCompact()
-            return
-        }
-
         let sessionKey = self.sessionKey
-
-        guard self.healthOK else {
-            self.errorText = "Gateway health not OK; cannot send"
+        let resetsSession = Self.isSessionResetCommand(trimmed)
+        if resetsSession {
+            await self.performSlashCommand(trimmed)
             return
         }
 
         self.isSending = true
         self.errorText = nil
-        let runId = UUID().uuidString
+        let draftInput = self.input
+        let draftAttachments = self.attachments
         let messageText = trimmed.isEmpty && !self.attachments.isEmpty ? "See attached." : trimmed
         let thinkingLevel = self.thinkingLevel
-        self.pendingRuns.insert(runId)
-        self.armPendingRunTimeout(runId: runId)
-        self.pendingToolCallsById = [:]
-        self.streamingAssistantText = nil
-
-        // Optimistically append user message to UI.
-        var userContent: [OpenClawChatMessageContent] = [
-            OpenClawChatMessageContent(
-                type: "text",
-                text: messageText,
-                thinking: nil,
-                thinkingSignature: nil,
-                mimeType: nil,
-                fileName: nil,
-                content: nil,
-                id: nil,
-                name: nil,
-                arguments: nil),
-        ]
-        let encodedAttachments = self.attachments.map { att -> OpenClawChatAttachmentPayload in
+        let encodedAttachments = draftAttachments.map { att -> OpenClawChatAttachmentPayload in
             OpenClawChatAttachmentPayload(
                 type: att.type,
                 mimeType: att.mimeType,
                 fileName: att.fileName,
                 content: att.data.base64EncodedString())
         }
-        for att in encodedAttachments {
+        let fingerprint = Self.sendDraftFingerprint(
+            input: messageText,
+            thinkingLevel: thinkingLevel,
+            attachments: encodedAttachments)
+        let reusedDraft = self.pendingSendDraft?.fingerprint == fingerprint ? self.pendingSendDraft : nil
+        let runId = reusedDraft?.runId ?? UUID().uuidString
+        let shouldAppendUserMessage = reusedDraft == nil
+        //let resetsSession = Self.isSessionResetCommand(messageText)
+        self.pendingSendDraft = PendingSendDraft(
+            fingerprint: fingerprint,
+            runId: runId,
+            draftInput: draftInput,
+            draftAttachments: draftAttachments,
+            messageText: messageText,
+            thinkingLevel: thinkingLevel,
+            encodedAttachments: encodedAttachments)
+        self.runStore.insert(runId)
+        self.armPendingRunTimeout(runId: runId)
+        self.toolStore.clear()
+        self.clearStreamingAssistantText()
+        if resetsSession {
+            self.runStore.trackReplaceOnRefresh(runId)
+        }
+        self.syncPublishedChatState()
+        await self.performSendNetwork(
+            sessionKey: sessionKey,
+            runId: runId,
+            messageText: messageText,
+            thinkingLevel: thinkingLevel,
+            encodedAttachments: encodedAttachments,
+            shouldAppendUserMessage: shouldAppendUserMessage,
+            pendingSendDraft: self.pendingSendDraft)
+    }
+
+    private func performSlashCommand(_ message: String) async {
+        self.isSending = true
+        self.errorText = nil
+        let draftInput = self.input
+        let draftAttachments = self.attachments
+        let messageText = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let runId = UUID().uuidString
+        let resetsSession = Self.isSessionResetCommand(messageText)
+        let pendingSendDraft = PendingSendDraft(
+            fingerprint: Self.sendDraftFingerprint(
+                input: messageText,
+                thinkingLevel: "off",
+                attachments: []),
+            runId: runId,
+            draftInput: draftInput,
+            draftAttachments: draftAttachments,
+            messageText: messageText,
+            thinkingLevel: "off",
+            encodedAttachments: [])
+        self.pendingSendDraft = pendingSendDraft
+        self.runStore.insert(runId)
+        self.armPendingRunTimeout(runId: runId)
+        self.toolStore.clear()
+        self.clearStreamingAssistantText()
+        if resetsSession {
+            self.runStore.trackReplaceOnRefresh(runId)
+        }
+        self.syncPublishedChatState()
+        defer { self.isSending = false }
+
+        self.input = ""
+        self.attachments = []
+        await self.performSendNetwork(
+            sessionKey: self.sessionKey,
+            runId: runId,
+            messageText: messageText,
+            thinkingLevel: "off",
+            encodedAttachments: [],
+            shouldAppendUserMessage: true,
+            pendingSendDraft: pendingSendDraft)
+    }
+
+    private func performSendNetwork(
+        sessionKey: String,
+        runId: String,
+        messageText: String,
+        thinkingLevel: String,
+        encodedAttachments: [OpenClawChatAttachmentPayload],
+        shouldAppendUserMessage: Bool,
+        pendingSendDraft: PendingSendDraft?)
+    async
+    {
+        defer { self.isSending = false }
+        if shouldAppendUserMessage {
+            var userContent: [OpenClawChatMessageContent] = []
             userContent.append(
                 OpenClawChatMessageContent(
-                    type: att.type,
-                    text: nil,
+                    type: "text",
+                    text: messageText,
                     thinking: nil,
                     thinkingSignature: nil,
-                    mimeType: att.mimeType,
-                    fileName: att.fileName,
-                    content: AnyCodable(att.content),
+                    mimeType: nil,
+                    fileName: nil,
+                    content: nil,
                     id: nil,
                     name: nil,
                     arguments: nil))
+            for att in encodedAttachments {
+                userContent.append(
+                    OpenClawChatMessageContent(
+                        type: att.type,
+                        text: nil,
+                        thinking: nil,
+                        thinkingSignature: nil,
+                        mimeType: att.mimeType,
+                        fileName: att.fileName,
+                        content: nil,
+                        id: nil,
+                        name: nil,
+                        arguments: nil))
+            }
+            if !userContent.isEmpty {
+                self.messageStore.appendLocalMessage(
+                    OpenClawChatMessage(
+                        id: UUID(),
+                        role: "user",
+                        content: userContent,
+                        timestamp: Date().timeIntervalSince1970 * 1000),
+                    trim: self.trimRetainedMessages,
+                    dedupe: Self.dedupeMessages)
+                self.cacheToolResultDetails(in: self.messageStore.messages)
+                self.syncPublishedChatState()
+            }
         }
-        self.messages.append(
-            OpenClawChatMessage(
-                id: UUID(),
-                role: "user",
-                content: userContent,
-                timestamp: Date().timeIntervalSince1970 * 1000))
 
-        // Clear input immediately for responsive UX (before network await)
         self.input = ""
         self.attachments = []
 
         do {
             await self.waitForPendingModelPatches(in: sessionKey)
+            chatUILogger.debug("calling transport.sendMessage, message='\(messageText)'")
             let response = try await self.transport.sendMessage(
                 sessionKey: sessionKey,
                 message: messageText,
                 thinking: thinkingLevel,
                 idempotencyKey: runId,
                 attachments: encodedAttachments)
+            chatUILogger.debug("transport.sendMessage returned, runId=\(response.runId)")
             if response.runId != runId {
                 self.clearPendingRun(runId)
-                self.pendingRuns.insert(response.runId)
+                self.runStore.transferReplaceTracking(from: runId, to: response.runId)
+                self.runStore.insert(response.runId)
                 self.armPendingRunTimeout(runId: response.runId)
+                self.syncPublishedChatState()
+            }
+            if let pendingSendDraft,
+               self.pendingSendDraft?.fingerprint == pendingSendDraft.fingerprint
+            {
+                self.pendingSendDraft = nil
             }
         } catch {
             self.clearPendingRun(runId)
-            self.errorText = error.localizedDescription
+            self.runStore.clearReplaceTracking(runId)
+            if let pendingSendDraft,
+               self.pendingSendDraft?.fingerprint == pendingSendDraft.fingerprint
+            {
+                self.input = pendingSendDraft.draftInput
+                self.attachments = pendingSendDraft.draftAttachments
+                self.pendingSendDraft = nil
+            }
+            self.appendChatErrorMessage(error.localizedDescription)
             chatUILogger.error("chat.send failed \(error.localizedDescription, privacy: .public)")
         }
-
-        self.isSending = false
     }
 
     private func performAbort() async {
-        guard !self.pendingRuns.isEmpty else { return }
+        guard !self.runStore.pendingRuns.isEmpty else { return }
         guard !self.isAborting else { return }
         self.isAborting = true
         defer { self.isAborting = false }
 
-        let runIds = Array(self.pendingRuns)
+        let runIds = Array(self.runStore.pendingRuns)
         for runId in runIds {
             do {
                 try await self.transport.abortRun(sessionKey: self.sessionKey, runId: runId)
@@ -602,6 +1035,7 @@ public final class OpenClawChatViewModel {
     private func fetchModels() async {
         do {
             self.modelChoices = try await self.transport.listModels()
+            self.invalidateModelDisplayLookupCache()
             self.syncSelectedModel()
         } catch {
             // Best-effort.
@@ -613,59 +1047,8 @@ public final class OpenClawChatViewModel {
         guard !next.isEmpty else { return }
         guard next != self.sessionKey else { return }
         self.sessionKey = next
+        self.clearToolResultDetailCache()
         self.modelSelectionID = Self.defaultModelSelectionID
-        await self.bootstrap()
-    }
-
-    private func performReset() async {
-        self.isLoading = true
-        self.errorText = nil
-        defer { self.isLoading = false }
-
-        do {
-            try await self.transport.resetSession(sessionKey: self.sessionKey)
-        } catch {
-            self.errorText = error.localizedDescription
-            chatUILogger.error("session reset failed \(error.localizedDescription, privacy: .public)")
-            return
-        }
-
-        await self.bootstrap()
-    }
-
-    private func performCompact() async {
-        guard !self.isCompacting else { return }
-        guard !self.isSending, self.pendingRuns.isEmpty, !self.isAborting else {
-            self.errorText = "Wait for the current response before compacting the session."
-            return
-        }
-        if let lastCompactAt,
-           Date().timeIntervalSince(lastCompactAt) < self.compactCooldown
-        {
-            self.errorText = "Please wait before compacting this session again."
-            return
-        }
-
-        self.isCompacting = true
-        self.isLoading = true
-        self.errorText = nil
-        defer {
-            self.isLoading = false
-            self.isCompacting = false
-        }
-
-        do {
-            try await self.transport.compactSession(sessionKey: self.sessionKey)
-        } catch {
-            self.errorText = "Unable to compact the session. Please try again."
-            let nsError = error as NSError
-            chatUILogger.error(
-                "compact failed domain=\(nsError.domain, privacy: .public) code=\(nsError.code, privacy: .public)")
-            chatUILogger.error("compact details=\(String(describing: error), privacy: .private)")
-            return
-        }
-
-        self.lastCompactAt = Date()
         await self.bootstrap()
     }
 
@@ -706,7 +1089,10 @@ public final class OpenClawChatViewModel {
         let previousRequestID = self.latestModelSelectionRequestIDsBySession[sessionKey]
         self.nextModelSelectionRequestID &+= 1
         let requestID = self.nextModelSelectionRequestID
-        let nextModelRef = self.modelRef(forSelectionID: next)
+        let nextModelRef =
+            next == Self.defaultModelSelectionID
+            ? self.resolvedDefaultModelSelectionID
+            : self.modelRef(forSelectionID: next)
         self.latestModelSelectionRequestIDsBySession[sessionKey] = requestID
         self.latestModelSelectionIDsBySession[sessionKey] = next
         self.beginModelPatch(for: sessionKey)
@@ -734,10 +1120,7 @@ public final class OpenClawChatViewModel {
                 self.latestModelSelectionRequestIDsBySession.removeValue(forKey: sessionKey)
             }
             if self.lastSuccessfulModelSelectionIDsBySession[sessionKey] == previous {
-                self.applySuccessfulModelSelection(
-                    previous,
-                    sessionKey: sessionKey,
-                    syncSelection: sessionKey == self.sessionKey)
+                self.applySuccessfulModelSelection(previous, sessionKey: sessionKey, syncSelection: sessionKey == self.sessionKey)
             }
             guard sessionKey == self.sessionKey else { return }
             self.modelSelectionID = previous
@@ -794,7 +1177,12 @@ public final class OpenClawChatViewModel {
     }
 
     private func syncSelectedModel() {
-        let currentSession = self.sessions.first(where: { $0.key == self.sessionKey })
+        if let overrideSelectionID = self.cachedModelOverrideSelectionID(for: self.sessionKey) {
+            self.modelSelectionID = overrideSelectionID
+            return
+        }
+
+        let currentSession = self.activeSessionEntry
         let explicitModelID = self.normalizedModelSelectionID(
             currentSession?.model,
             provider: currentSession?.modelProvider)
@@ -817,20 +1205,30 @@ public final class OpenClawChatViewModel {
         guard let modelID else { return nil }
         let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let provider = Self.normalizedProvider(provider) {
-            let providerQualified = Self.providerQualifiedModelSelectionID(modelID: trimmed, provider: provider)
-            if let match = self.modelChoices.first(where: {
-                $0.selectionID == providerQualified ||
-                    ($0.modelID == trimmed && Self.normalizedProvider($0.provider) == provider)
-            }) {
-                return match.selectionID
-            }
-            return providerQualified
-        }
+
         if self.modelChoices.contains(where: { $0.selectionID == trimmed }) {
             return trimmed
         }
-        let matches = self.modelChoices.filter { $0.modelID == trimmed || $0.selectionID == trimmed }
+
+        let directModelMatches = self.modelChoices.filter { $0.modelID == trimmed }
+        if directModelMatches.count == 1 {
+            return directModelMatches[0].selectionID
+        }
+
+        if let provider = Self.normalizedProvider(provider) {
+            let providerQualified = Self.providerQualifiedModelSelectionID(modelID: trimmed, provider: provider)
+            if self.modelChoices.contains(where: { $0.selectionID == providerQualified }) {
+                return providerQualified
+            }
+            if let exactProviderMatch = self.modelChoices.first(where: {
+                $0.modelID == trimmed && Self.normalizedProvider($0.provider) == provider
+            }) {
+                return exactProviderMatch.selectionID
+            }
+            return trimmed.contains("/") ? trimmed : providerQualified
+        }
+
+        let matches = self.modelChoices.filter { $0.selectionID == trimmed || $0.modelID == trimmed }
         if matches.count == 1 {
             return matches[0].selectionID
         }
@@ -846,8 +1244,91 @@ public final class OpenClawChatViewModel {
     }
 
     private func modelLabel(for modelID: String) -> String {
-        self.modelChoices.first(where: { $0.selectionID == modelID || $0.modelID == modelID })?.displayLabel ??
-            modelID
+        let normalized = self.normalizedSelectionID(modelID)
+        if normalized == Self.defaultModelSelectionID {
+            return self.defaultModelLabel
+        }
+        if let match = self.modelChoices.first(where: { $0.selectionID == normalized || $0.modelID == normalized }) {
+            return self.modelDisplayLabel(for: match)
+        }
+        return normalized
+    }
+
+    public func modelOptionLabel(_ choice: OpenClawChatModelChoice) -> String {
+        self.modelDisplayLabel(for: choice)
+    }
+
+    private func modelDisplayLabel(for choice: OpenClawChatModelChoice) -> String {
+        self.modelDisplayLookup()[choice.selectionID.lowercased()] ?? self.rawModelDisplayLabel(for: choice)
+    }
+
+    private func rawModelDisplayLabel(for choice: OpenClawChatModelChoice) -> String {
+        let provider = choice.provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        return provider.isEmpty ? choice.modelID : "\(choice.modelID) · \(provider)"
+    }
+
+    private func resolvedModelCatalogName(for choice: OpenClawChatModelChoice) -> String {
+        let alias = choice.alias?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !alias.isEmpty {
+            return alias
+        }
+        let name = choice.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name
+    }
+
+    private func modelDisplayLookup() -> [String: String] {
+        if self.cachedModelDisplayLookupChoices == self.modelChoices {
+            return self.cachedModelDisplayLookup
+        }
+
+        var nameToValues: [String: Set<String>] = [:]
+        var nameProviderToValues: [String: Set<String>] = [:]
+
+        for choice in self.modelChoices {
+            let name = self.resolvedModelCatalogName(for: choice)
+            guard !name.isEmpty else { continue }
+
+            let qualifiedKey = choice.selectionID.lowercased()
+            let normalizedName = name.lowercased()
+            let providerKey = "\(normalizedName)\u{0}\(Self.normalizedProvider(choice.provider) ?? "")"
+
+            nameToValues[normalizedName, default: []].insert(qualifiedKey)
+            nameProviderToValues[providerKey, default: []].insert(qualifiedKey)
+        }
+
+        var lookup: [String: String] = [:]
+        for choice in self.modelChoices {
+            let qualifiedKey = choice.selectionID.lowercased()
+            let name = self.resolvedModelCatalogName(for: choice)
+            guard !name.isEmpty else {
+                lookup[qualifiedKey] = self.rawModelDisplayLabel(for: choice)
+                continue
+            }
+
+            let normalizedName = name.lowercased()
+            if (nameToValues[normalizedName]?.count ?? 0) <= 1 {
+                lookup[qualifiedKey] = name
+                continue
+            }
+
+            let normalizedProvider = Self.normalizedProvider(choice.provider)
+            let providerKey = "\(normalizedName)\u{0}\(normalizedProvider ?? "")"
+            if (nameProviderToValues[providerKey]?.count ?? 0) <= 1 {
+                lookup[qualifiedKey] = normalizedProvider.map { "\(name) · \($0)" } ?? "\(name) · \(choice.modelID)"
+                continue
+            }
+
+            lookup[qualifiedKey] = "\(name) · \(self.rawModelDisplayLabel(for: choice))"
+        }
+
+        self.cachedModelDisplayLookupChoices = self.modelChoices
+        self.cachedModelDisplayLookup = lookup
+        return lookup
+    }
+
+    private func invalidateModelDisplayLookupCache() {
+        self.cachedModelDisplayLookupChoices.removeAll(keepingCapacity: false)
+        self.cachedModelDisplayLookup.removeAll(keepingCapacity: false)
     }
 
     private func applySuccessfulModelSelection(_ selectionID: String, sessionKey: String, syncSelection: Bool) {
@@ -860,8 +1341,7 @@ public final class OpenClawChatViewModel {
             syncSelection: syncSelection)
     }
 
-    private func resolvedSessionModelIdentity(forSelectionID selectionID: String)
-    -> (modelID: String?, modelProvider: String?) {
+    private func resolvedSessionModelIdentity(forSelectionID selectionID: String) -> (modelID: String?, modelProvider: String?) {
         guard let modelRef = self.modelRef(forSelectionID: selectionID) else {
             return (nil, nil)
         }
@@ -883,6 +1363,22 @@ public final class OpenClawChatViewModel {
             return modelID
         }
         return "\(provider)/\(modelID)"
+    }
+
+    private var activeSessionEntry: OpenClawChatSessionEntry? {
+        self.sessions.first { Self.matchesCurrentSessionKey(incoming: $0.key, current: self.sessionKey) }
+    }
+
+    private func cachedModelOverrideSelectionID(for sessionKey: String) -> String? {
+        let latest = self.latestModelSelectionIDsBySession[sessionKey]
+        let successful = self.lastSuccessfulModelSelectionIDsBySession[sessionKey]
+        let cached = latest ?? successful
+        let normalized = cached.map(self.normalizedSelectionID)
+        guard let normalized else { return nil }
+        if normalized == Self.defaultModelSelectionID {
+            return nil
+        }
+        return normalized
     }
 
     private func updateCurrentSessionModel(
@@ -955,15 +1451,17 @@ public final class OpenClawChatViewModel {
         case .seqGap:
             self.errorText = nil
             self.clearPendingRuns(reason: nil)
+            self.clearStreamingAssistantText()
             Task {
-                await self.refreshHistoryAfterRun()
                 await self.pollHealthIfNeeded(force: true)
             }
         }
     }
 
     private func handleChatEvent(_ chat: OpenClawChatEventPayload) {
-        let isOurRun = chat.runId.flatMap { self.pendingRuns.contains($0) } ?? false
+        let isOurRun = chat.runId.map { self.runStore.contains($0) } ?? false
+        let snapshotMessage = Self.decodeChatEventMessage(chat.message)
+        let visibleSnapshotMessage = snapshotMessage.flatMap { self.visibleMessage($0, sessionKey: chat.sessionKey) }
 
         // Gateway may publish canonical session keys (for example "agent:main:main")
         // even when this view currently uses an alias key (for example "main").
@@ -976,12 +1474,35 @@ public final class OpenClawChatViewModel {
             return
         }
         if !isOurRun {
-            // Keep multiple clients in sync: if another client finishes a run for our session, refresh history.
             switch chat.state {
-            case "final", "aborted", "error":
-                self.streamingAssistantText = nil
-                self.pendingToolCallsById = [:]
-                Task { await self.refreshHistoryAfterRun() }
+            case "final":
+                self.toolStore.clear()
+                if let visibleSnapshotMessage {
+                    self.appendLocalMessage(visibleSnapshotMessage)
+                    self.clearStreamingAssistantText()
+                    self.syncPublishedChatState()
+                    return
+                }
+                if self.appendStreamingAssistantTextAsFinalMessageIfNeeded() {
+                    return
+                }
+                self.clearStreamingAssistantText()
+                self.syncPublishedChatState()
+            case "aborted", "error":
+                self.toolStore.clear()
+                self.clearStreamingAssistantText()
+                if chat.state == "error" {
+                    self.appendChatErrorMessage(chat.errorMessage ?? "Chat failed")
+                }
+                self.syncPublishedChatState()
+            case "delta":
+                if let snapshotMessage {
+                    let text = snapshotMessage.content.compactMap(\.text).joined(separator: "\n")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty {
+                        self.setStreamingAssistantText(text)
+                    }
+                }
             default:
                 break
             }
@@ -993,17 +1514,96 @@ public final class OpenClawChatViewModel {
             if chat.state == "error" {
                 self.errorText = chat.errorMessage ?? "Chat failed"
             }
+            let replaceMessages = self.runStore.consumeReplaceTracking(chat.runId)
             if let runId = chat.runId {
                 self.clearPendingRun(runId)
-            } else if self.pendingRuns.count <= 1 {
+            } else if self.runStore.pendingRunCount <= 1 {
                 self.clearPendingRuns(reason: nil)
             }
-            self.pendingToolCallsById = [:]
-            self.streamingAssistantText = nil
-            Task { await self.refreshHistoryAfterRun() }
+            self.toolStore.clear()
+            if chat.state == "final" {
+                if replaceMessages {
+                    Task { await self.refreshHistoryAfterRun(replaceMessages: true) }
+                    return
+                }
+                if let visibleSnapshotMessage {
+                    self.appendLocalMessage(visibleSnapshotMessage)
+                    self.clearStreamingAssistantText()
+                    self.syncPublishedChatState()
+                    return
+                }
+                Task { await self.refreshHistoryAfterRun(replaceMessages: false) }
+                return
+            }
+            self.clearStreamingAssistantText()
+            self.syncPublishedChatState()
+        case "delta":
+            if let snapshotMessage,
+               let text = Self.primaryText(for: snapshotMessage),
+               !text.isEmpty
+            {
+                self.setStreamingAssistantText(text)
+            }
         default:
             break
         }
+    }
+
+    private func appendChatErrorMessage(_ text: String) {
+        let trimmed = ChatTextSafety.sanitizeErrorText(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        self.appendLocalMessage(
+            OpenClawChatMessage(
+                id: UUID(),
+                role: "assistant",
+                content: [
+                    OpenClawChatMessageContent(
+                        type: "text",
+                        text: trimmed,
+                        thinking: nil,
+                        thinkingSignature: nil,
+                        mimeType: nil,
+                        fileName: nil,
+                        content: nil,
+                        id: nil,
+                        name: nil,
+                        arguments: nil),
+                ],
+                timestamp: Date().timeIntervalSince1970 * 1000))
+    }
+
+    private func appendStreamingAssistantTextAsFinalMessageIfNeeded() -> Bool {
+        let text = self.messageStore.streamingAssistantText?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !text.isEmpty else { return false }
+
+        self.appendLocalMessage(
+            OpenClawChatMessage(
+                id: UUID(),
+                role: "assistant",
+                content: [
+                    OpenClawChatMessageContent(
+                        type: "text",
+                        text: text,
+                        thinking: nil,
+                        thinkingSignature: nil,
+                        mimeType: nil,
+                        fileName: nil,
+                        content: nil,
+                        id: nil,
+                        name: nil,
+                        arguments: nil),
+                ],
+                timestamp: Date().timeIntervalSince1970 * 1000))
+        self.clearStreamingAssistantText()
+        return true
+    }
+
+    private static func primaryText(for message: OpenClawChatMessage) -> String? {
+        let text = message.content.compactMap(\.text).joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
     }
 
     private static func matchesCurrentSessionKey(incoming: String, current: String) -> Bool {
@@ -1022,49 +1622,184 @@ public final class OpenClawChatViewModel {
     }
 
     private func handleAgentEvent(_ evt: OpenClawAgentEventPayload) {
-        if let sessionId, evt.runId != sessionId {
+        let isPendingRun = self.runStore.contains(evt.runId)
+        let matchesLegacySessionScopedStream = self.messageStore.sessionId == evt.runId
+        if !isPendingRun && !matchesLegacySessionScopedStream {
             return
         }
 
         switch evt.stream {
         case "assistant":
             if let text = evt.data["text"]?.value as? String {
-                self.streamingAssistantText = text
+                self.setStreamingAssistantText(text)
             }
         case "tool":
-            guard let phase = evt.data["phase"]?.value as? String else { return }
-            guard let name = evt.data["name"]?.value as? String else { return }
-            guard let toolCallId = evt.data["toolCallId"]?.value as? String else { return }
-            if phase == "start" {
-                let args = evt.data["args"]
-                self.pendingToolCallsById[toolCallId] = OpenClawChatPendingToolCall(
+            guard let phase = Self.agentEventString(evt.data, keys: ["phase"]) else { return }
+            guard let name = Self.agentEventString(evt.data, keys: ["name", "toolName", "tool"]) else { return }
+            guard let toolCallId = Self.agentEventString(evt.data, keys: ["toolCallId", "toolcallid", "id"]) else { return }
+            let eventTimestamp = evt.ts.map(Double.init) ?? Date().timeIntervalSince1970 * 1000
+            let normalizedPhase = phase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let args = evt.data["args"] ?? evt.data["arguments"]
+            let statusText = Self.agentToolStatusText(evt.data, phase: normalizedPhase)
+            if normalizedPhase == "start" {
+                let wasEmpty = self.toolStore.pendingToolCallsById.isEmpty
+                self.toolStore.start(
                     toolCallId: toolCallId,
                     name: name,
                     args: args,
-                    startedAt: evt.ts.map(Double.init) ?? Date().timeIntervalSince1970 * 1000,
-                    isError: nil)
-            } else if phase == "result" {
-                self.pendingToolCallsById[toolCallId] = nil
+                    startedAt: eventTimestamp,
+                    phase: normalizedPhase,
+                    statusText: statusText,
+                    isError: false)
+                self.upsertRealtimeToolCallMessage(
+                    toolCallId: toolCallId,
+                    name: name,
+                    args: args,
+                    timestamp: eventTimestamp,
+                    finished: false)
+                self.publishToolState(immediate: wasEmpty)
+            } else if normalizedPhase == "result" {
+                self.toolStore.finish(toolCallId: toolCallId)
+                self.upsertRealtimeToolCallMessage(
+                    toolCallId: toolCallId,
+                    name: name,
+                    args: nil,
+                    timestamp: eventTimestamp,
+                    finished: true)
+                self.publishToolState(immediate: false)
+            } else {
+                let isErrorPhase = normalizedPhase == "error" || normalizedPhase == "failed"
+                self.toolStore.update(
+                    toolCallId: toolCallId,
+                    name: name,
+                    args: args,
+                    startedAt: eventTimestamp,
+                    phase: normalizedPhase,
+                    statusText: statusText,
+                    isError: isErrorPhase)
+                self.publishToolState(immediate: false)
             }
         default:
             break
         }
     }
 
-    private func refreshHistoryAfterRun() async {
-        do {
-            let payload = try await self.transport.requestHistory(sessionKey: self.sessionKey)
-            self.messages = Self.reconcileRunRefreshMessages(
-                previous: self.messages,
-                incoming: Self.decodeMessages(payload.messages ?? []))
-            self.sessionId = payload.sessionId
-            if !self.prefersExplicitThinkingLevel,
-               let level = Self.normalizedThinkingLevel(payload.thinkingLevel)
-            {
-                self.thinkingLevel = level
+    private static func agentEventString(_ data: [String: AnyCodable], keys: [String]) -> String? {
+        for key in keys {
+            if let value = data[key]?.value as? String {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
             }
-        } catch {
-            chatUILogger.error("refresh history failed \(error.localizedDescription, privacy: .public)")
+        }
+        return nil
+    }
+
+    private static func agentToolStatusText(_ data: [String: AnyCodable], phase: String) -> String? {
+        if let direct = Self.agentEventString(data, keys: ["statusText", "detail", "message", "error", "progress"]) {
+            return direct
+        }
+        switch phase {
+        case "start":
+            return "Starting…"
+        case "result":
+            return "Completed"
+        case "error", "failed":
+            return "Failed"
+        default:
+            let trimmed = phase.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return trimmed.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
+    private func publishToolState(immediate: Bool) {
+        self.pendingToolStatePublishTask?.cancel()
+        self.pendingToolStatePublishTask = nil
+        guard !immediate else {
+            self.syncPublishedChatState()
+            return
+        }
+        self.pendingToolStatePublishTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.pendingToolStatePublishTask = nil
+                self.syncPublishedChatState()
+            }
+        }
+    }
+
+    private func beginHistorySyncRequest() -> UInt64 {
+        self.nextHistorySyncRequestID &+= 1
+        return self.nextHistorySyncRequestID
+    }
+
+    private func isCurrentHistorySyncRequest(_ requestID: UInt64) -> Bool {
+        requestID == self.nextHistorySyncRequestID
+    }
+
+    private func visibleMessage(_ message: OpenClawChatMessage, sessionKey: String?) -> OpenClawChatMessage? {
+        let normalizedSessionKey = (sessionKey ?? self.sessionKey).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedSessionKey.isEmpty else { return message }
+        guard message.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "user" else {
+            return message
+        }
+
+        let text = message.content
+            .compactMap(\.text)
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return message }
+
+        if TalkHiddenMessageRegistry.shared.consumeIfHidden(sessionKey: normalizedSessionKey, text: text) {
+            return nil
+        }
+        return message
+    }
+
+    private func clearToolResultDetailCache() {
+        self.toolResultDetailCache.removeAll(keepingCapacity: false)
+        self.toolResultDetailCacheOrder.removeAll(keepingCapacity: false)
+    }
+
+    private func cacheToolResultDetails(in messages: [OpenClawChatMessage]) {
+        for message in messages {
+            self.cacheToolResultDetails(in: message)
+        }
+    }
+
+    private func cacheToolResultDetails(in message: OpenClawChatMessage) {
+        let messageToolCallId = message.toolCallId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let messageDetail = message.content
+            .compactMap(\.text)
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !messageToolCallId.isEmpty, !messageDetail.isEmpty {
+            self.cacheToolResultDetail(messageDetail, for: messageToolCallId)
+        }
+
+        for content in message.content {
+            let kind = (content.type ?? "").lowercased()
+            guard kind == "toolresult" || kind == "tool_result" else { continue }
+            let toolCallId = content.id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let detail = (content.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !toolCallId.isEmpty, !detail.isEmpty else { continue }
+            self.cacheToolResultDetail(detail, for: toolCallId)
+        }
+    }
+
+    private func cacheToolResultDetail(_ detail: String, for toolCallId: String) {
+        if self.toolResultDetailCache[toolCallId] == nil {
+            self.toolResultDetailCacheOrder.append(toolCallId)
+        }
+        self.toolResultDetailCache[toolCallId] = detail
+
+        while self.toolResultDetailCacheOrder.count > Self.maxCachedToolResultDetails {
+            let evicted = self.toolResultDetailCacheOrder.removeFirst()
+            self.toolResultDetailCache.removeValue(forKey: evicted)
         }
     }
 
@@ -1075,25 +1810,35 @@ public final class OpenClawChatViewModel {
             try? await Task.sleep(nanoseconds: timeoutMs * 1_000_000)
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                guard self.pendingRuns.contains(runId) else { return }
+                guard self.runStore.contains(runId) else { return }
                 self.clearPendingRun(runId)
+                if self.pendingSendDraft?.runId == runId {
+                    self.pendingSendDraft = nil
+                }
                 self.errorText = "Timed out waiting for a reply; try again or refresh."
             }
         }
     }
 
     private func clearPendingRun(_ runId: String) {
-        self.pendingRuns.remove(runId)
+        self.runStore.remove(runId)
         self.pendingRunTimeoutTasks[runId]?.cancel()
         self.pendingRunTimeoutTasks[runId] = nil
+        self.syncPublishedChatState()
     }
 
     private func clearPendingRuns(reason: String?) {
-        for runId in self.pendingRuns {
+        for runId in self.runStore.pendingRuns {
             self.pendingRunTimeoutTasks[runId]?.cancel()
         }
         self.pendingRunTimeoutTasks.removeAll()
-        self.pendingRuns.removeAll()
+        self.pendingHistoryRetryTask?.cancel()
+        self.pendingHistoryRetryTask = nil
+        self.pendingToolStatePublishTask?.cancel()
+        self.pendingToolStatePublishTask = nil
+        self.runStore.removeAll()
+        self.pendingSendDraft = nil
+        self.syncPublishedChatState()
         if let reason, !reason.isEmpty {
             self.errorText = reason
         }
@@ -1109,6 +1854,63 @@ public final class OpenClawChatViewModel {
             self.healthOK = ok
         } catch {
             self.healthOK = false
+        }
+    }
+
+    private func refreshHistoryAfterRun(replaceMessages: Bool = false) async {
+        let requestID = self.beginHistorySyncRequest()
+        do {
+            let payload = try await self.transport.requestHistory(sessionKey: self.sessionKey)
+            guard self.isCurrentHistorySyncRequest(requestID) else { return }
+            if !replaceMessages, self.hasActiveLiveChatOutput() {
+                self.scheduleHistoryRetry()
+                return
+            }
+            let incoming = Self.decodeMessages(payload.messages ?? []).filter {
+                self.visibleMessage($0, sessionKey: payload.sessionKey) != nil
+            }
+            let previousMessages = self.messageStore.messages
+            let hadStreamingAssistantText = self.messageStore.streamingAssistantText != nil
+            let incomingLooksIncomplete = hadStreamingAssistantText &&
+                !replaceMessages &&
+                incoming.count < previousMessages.count
+            if incomingLooksIncomplete {
+                self.scheduleHistoryRetry()
+                return
+            }
+            let refreshedMessages = replaceMessages
+                ? Self.reconcileMessageIDs(previous: previousMessages, incoming: incoming)
+                : Self.reconcileRunRefreshMessages(previous: previousMessages, incoming: incoming)
+            self.messageStore.setMessages(self.trimRetainedMessages(refreshedMessages))
+            self.messageStore.sessionId = payload.sessionId
+            if !self.prefersExplicitThinkingLevel,
+               let level = Self.normalizedThinkingLevel(payload.thinkingLevel)
+            {
+                self.thinkingLevel = level
+            }
+            self.clearStreamingAssistantText()
+            self.syncPublishedChatState()
+            self.pendingHistoryRetryTask?.cancel()
+            self.pendingHistoryRetryTask = nil
+        } catch {
+            guard self.isCurrentHistorySyncRequest(requestID) else { return }
+            chatUILogger.error("refresh history failed \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func hasActiveLiveChatOutput() -> Bool {
+        self.isSending || self.runStore.pendingRunCount > 0 || self.messageStore.streamingAssistantText != nil
+    }
+
+    private func scheduleHistoryRetry() {
+        self.pendingHistoryRetryTask?.cancel()
+        self.pendingHistoryRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                Task { await self.refreshHistoryAfterRun() }
+            }
         }
     }
 
@@ -1170,6 +1972,26 @@ public final class OpenClawChatViewModel {
         #endif
     }
 
+    private static func sendDraftFingerprint(
+        input: String,
+        thinkingLevel: String,
+        attachments: [OpenClawChatAttachmentPayload]) -> String
+    {
+        let attachmentFingerprint = attachments.map { attachment in
+            [
+                attachment.type,
+                attachment.mimeType,
+                attachment.fileName,
+                attachment.content,
+            ].joined(separator: "\u{001F}")
+        }.joined(separator: "\u{001E}")
+        return [
+            thinkingLevel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            input.trimmingCharacters(in: .whitespacesAndNewlines),
+            attachmentFingerprint,
+        ].joined(separator: "\u{001D}")
+    }
+
     private static func normalizedThinkingLevel(_ level: String?) -> String? {
         guard let level else { return nil }
         let trimmed = level.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1178,4 +2000,54 @@ public final class OpenClawChatViewModel {
         }
         return trimmed
     }
+    
+    
+    
+    
+    ///////////////////
+    private static func reconcileMessageIDs(
+        previous: [OpenClawChatMessage],
+        incoming: [OpenClawChatMessage]) -> [OpenClawChatMessage]
+    {
+        var previousByDedupeKey: [String: UUID] = [:]
+        for msg in previous {
+            if let key = dedupeKey(for: msg) {
+                previousByDedupeKey[key] = msg.id
+            }
+        }
+        return incoming.map { msg in
+            guard let key = dedupeKey(for: msg),
+                  let existingID = previousByDedupeKey[key]
+            else { return msg }
+            return OpenClawChatMessage(
+                id: existingID,
+                role: msg.role,
+                content: msg.content,
+                timestamp: msg.timestamp,
+                toolCallId: msg.toolCallId,
+                toolName: msg.toolName,
+                usage: msg.usage,
+                stopReason: msg.stopReason)
+        }
+    }
+
+    private static func reconcileRunRefreshMessages(
+        previous: [OpenClawChatMessage],
+        incoming: [OpenClawChatMessage]) -> [OpenClawChatMessage]
+    {
+        var incomingKeys = Set<String>()
+        for msg in incoming {
+            if let key = dedupeKey(for: msg) {
+                incomingKeys.insert(key)
+            }
+        }
+        let localOnly = previous.filter { msg in
+            guard let key = dedupeKey(for: msg) else { return true }
+            return !incomingKeys.contains(key)
+        }
+        return dedupeMessages(localOnly + incoming)
+    }
+    ///////////////////
+    
+    
 }

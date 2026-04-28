@@ -1,9 +1,9 @@
 import Foundation
 
 enum ChatMarkdownPreprocessor {
-    /// Keep in sync with `src/auto-reply/reply/strip-inbound-meta.ts`
-    /// (`INBOUND_META_SENTINELS`), and extend parser expectations in
-    /// `ChatMarkdownPreprocessorTests` when sentinels change.
+    // Keep in sync with `src/auto-reply/reply/strip-inbound-meta.ts`
+    // (`INBOUND_META_SENTINELS`), and extend parser expectations in
+    // `ChatMarkdownPreprocessorTests` when sentinels change.
     private static let inboundContextHeaders = [
         "Conversation info (untrusted metadata):",
         "Sender (untrusted metadata):",
@@ -32,6 +32,14 @@ enum ChatMarkdownPreprocessor {
 
     private static let markdownImagePattern = #"!\[([^\]]*)\]\(([^)]+)\)"#
     private static let messageIdHintPattern = #"^\s*\[message_id:\s*[^\]]+\]\s*$"#
+    private static let appendedSystemEventLabels = [
+        "system",
+        "assistant",
+        "internal",
+        "hook system",
+    ]
+    private static let appendedSystemEventTimestampPattern =
+        #"(?:^|\s)(?:[A-Za-z]{3}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?(?:\s+(?:GMT|UTC)[+-]?\d{0,2}(?::\d{2})?)?(?:\s|$)"#
 
     struct InlineImage: Identifiable {
         let id = UUID()
@@ -49,18 +57,19 @@ enum ChatMarkdownPreprocessor {
         let withoutMessageIdHints = self.stripMessageIdHints(withoutEnvelope)
         let withoutContextBlocks = self.stripInboundContextBlocks(withoutMessageIdHints)
         let withoutTimestamps = self.stripPrefixedTimestamps(withoutContextBlocks)
+        let withoutAppendedSystemEvents = self.stripAppendedSystemEventSuffix(withoutTimestamps)
         guard let re = try? NSRegularExpression(pattern: self.markdownImagePattern) else {
-            return Result(cleaned: self.normalize(withoutTimestamps), images: [])
+            return Result(cleaned: self.normalize(withoutAppendedSystemEvents), images: [])
         }
 
-        let ns = withoutTimestamps as NSString
+        let ns = withoutAppendedSystemEvents as NSString
         let matches = re.matches(
-            in: withoutTimestamps,
+            in: withoutAppendedSystemEvents,
             range: NSRange(location: 0, length: ns.length))
-        if matches.isEmpty { return Result(cleaned: self.normalize(withoutTimestamps), images: []) }
+        if matches.isEmpty { return Result(cleaned: self.normalize(withoutAppendedSystemEvents), images: []) }
 
         var images: [InlineImage] = []
-        let cleaned = NSMutableString(string: withoutTimestamps)
+        let cleaned = NSMutableString(string: withoutAppendedSystemEvents)
 
         for match in matches.reversed() {
             guard match.numberOfRanges >= 3 else { continue }
@@ -152,13 +161,11 @@ enum ChatMarkdownPreprocessor {
         for index in lines.indices {
             let currentLine = lines[index]
 
-            if !inMetaBlock, self.shouldStripTrailingUntrustedContext(lines: lines, index: index) {
+            if !inMetaBlock && self.shouldStripTrailingUntrustedContext(lines: lines, index: index) {
                 break
             }
 
-            if !inMetaBlock,
-               self.inboundContextHeaders.contains(currentLine.trimmingCharacters(in: .whitespacesAndNewlines))
-            {
+            if !inMetaBlock && self.inboundContextHeaders.contains(currentLine.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 let nextLine = index + 1 < lines.count ? lines[index + 1] : nil
                 if nextLine?.trimmingCharacters(in: .whitespacesAndNewlines) != "```json" {
                     outputLines.append(currentLine)
@@ -170,7 +177,7 @@ enum ChatMarkdownPreprocessor {
             }
 
             if inMetaBlock {
-                if !inFencedJson, currentLine.trimmingCharacters(in: .whitespacesAndNewlines) == "```json" {
+                if !inFencedJson && currentLine.trimmingCharacters(in: .whitespacesAndNewlines) == "```json" {
                     inFencedJson = true
                     continue
                 }
@@ -212,6 +219,78 @@ enum ChatMarkdownPreprocessor {
     private static func stripPrefixedTimestamps(_ raw: String) -> String {
         let pattern = #"(?m)^\[[A-Za-z]{3}\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(?:GMT|UTC)[+-]?\d{0,2}\]\s*"#
         return raw.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+    }
+
+    private static func stripAppendedSystemEventSuffix(_ raw: String) -> String {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        guard let cutoff = self.firstAppendedSystemEventIndex(in: normalized) else {
+            return raw
+        }
+        return self.trimTrailingSystemEventSeparator(String(normalized[..<cutoff]))
+    }
+
+    private static func firstAppendedSystemEventIndex(in text: String) -> String.Index? {
+        var searchStart = text.startIndex
+        while let colonIndex = text[searchStart...].firstIndex(of: ":") {
+            let lineStart = text[..<colonIndex].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
+            let labelRange = lineStart..<colonIndex
+            if self.looksLikeAppendedSystemEvent(
+                in: text,
+                labelRange: labelRange,
+                colonIndex: colonIndex)
+            {
+                return labelRange.lowerBound
+            }
+            searchStart = text.index(after: colonIndex)
+        }
+
+        return nil
+    }
+
+    private static func looksLikeAppendedSystemEvent(
+        in text: String,
+        labelRange: Range<String.Index>,
+        colonIndex: String.Index) -> Bool
+    {
+        let prefix = text[..<labelRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prefix.isEmpty else { return false }
+        guard self.isAppendedSystemEventLabel(String(text[labelRange])) else { return false }
+
+        var cursor = text.index(after: colonIndex)
+        while cursor < text.endIndex, text[cursor].isWhitespace {
+            cursor = text.index(after: cursor)
+        }
+        guard cursor < text.endIndex, text[cursor] == "[" else {
+            return false
+        }
+        guard let headerEnd = text[cursor...].firstIndex(of: "]") else {
+            return false
+        }
+
+        let header = String(text[text.index(after: cursor)..<headerEnd])
+        return header.range(
+            of: self.appendedSystemEventTimestampPattern,
+            options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static func isAppendedSystemEventLabel(_ raw: String) -> Bool {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"\s*\([^)]*\)\s*"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !normalized.isEmpty else { return false }
+        return self.appendedSystemEventLabels.contains(normalized)
+    }
+
+    private static func trimTrailingSystemEventSeparator(_ raw: String) -> String {
+        var output = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = output.last, [",", "，", ";", "；", ":", "："].contains(last) {
+            output.removeLast()
+            output = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return output
     }
 
     private static func normalize(_ raw: String) -> String {

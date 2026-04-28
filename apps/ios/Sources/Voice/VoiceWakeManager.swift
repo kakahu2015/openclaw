@@ -194,7 +194,7 @@ final class VoiceWakeManager: NSObject {
             return
         }
 
-        self.speechRecognizer = SFSpeechRecognizer()
+        self.speechRecognizer = Self.makeSpeechRecognizer()
         guard self.speechRecognizer != nil else {
             self.statusText = "Speech recognizer unavailable"
             self.isListening = false
@@ -245,6 +245,8 @@ final class VoiceWakeManager: NSObject {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
+        request.taskHint = .dictation
+        request.contextualStrings = self.activeTriggerWords
         self.recognitionRequest = request
 
         let inputNode = self.audioEngine.inputNode
@@ -372,6 +374,42 @@ final class VoiceWakeManager: NSObject {
             .defaultToSpeaker,
         ])
         try session.setActive(true, options: [])
+    }
+
+    private nonisolated static func makeSpeechRecognizer() -> SFSpeechRecognizer? {
+        for identifier in self.preferredSpeechLocaleIdentifiers() {
+            if let recognizer = SFSpeechRecognizer(locale: Locale(identifier: identifier)),
+               recognizer.isAvailable
+            {
+                return recognizer
+            }
+        }
+        return SFSpeechRecognizer()
+    }
+
+    private nonisolated static func preferredSpeechLocaleIdentifiers() -> [String] {
+        var identifiers: [String] = []
+        for raw in Locale.preferredLanguages {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !identifiers.contains(trimmed) {
+                identifiers.append(trimmed)
+            }
+
+            let locale = Locale(identifier: trimmed)
+            if let languageCode = locale.language.languageCode?.identifier,
+               !languageCode.isEmpty,
+               !identifiers.contains(languageCode)
+            {
+                identifiers.append(languageCode)
+            }
+        }
+
+        let current = Locale.current.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !current.isEmpty, !identifiers.contains(current) {
+            identifiers.append(current)
+        }
+
+        return identifiers
     }
 
     private nonisolated static func requestMicrophonePermission() async -> Bool {

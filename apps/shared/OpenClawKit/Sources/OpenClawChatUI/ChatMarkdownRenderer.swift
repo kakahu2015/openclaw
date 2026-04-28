@@ -33,6 +33,7 @@ struct ChatMarkdownRenderer: View {
                 InlineImageList(images: processed.images)
             }
         }
+        .chatMessageTextSelection()
     }
 }
 
@@ -43,7 +44,7 @@ private struct ChatMarkdownStyle: ViewModifier {
     let textColor: Color
 
     func body(content: Content) -> some View {
-        Group {
+        let styled = Group {
             if self.variant == .compact {
                 content.textual.structuredTextStyle(.default)
             } else {
@@ -53,7 +54,8 @@ private struct ChatMarkdownStyle: ViewModifier {
         .font(self.font)
         .foregroundStyle(self.textColor)
         .textual.inlineStyle(self.inlineStyle)
-        .textual.textSelection(.enabled)
+
+        styled
     }
 
     private var inlineStyle: InlineStyle {
@@ -65,12 +67,18 @@ private struct ChatMarkdownStyle: ViewModifier {
     }
 }
 
+private extension View {
+    func chatMessageTextSelection() -> some View {
+        self.textSelection(.enabled)
+    }
+}
+
 @MainActor
 private struct InlineImageList: View {
     let images: [ChatMarkdownPreprocessor.InlineImage]
 
     var body: some View {
-        ForEach(self.images, id: \.id) { item in
+        ForEach(images, id: \.id) { item in
             if let img = item.image {
                 OpenClawPlatformImageFactory.image(img)
                     .resizable()

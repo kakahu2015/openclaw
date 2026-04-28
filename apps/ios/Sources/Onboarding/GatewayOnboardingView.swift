@@ -65,7 +65,7 @@ private struct AutoDetectStep: View {
     }
 
     private func triggerAutoConnect() {
-        guard self.appModel.gatewayServerName == nil else { return }
+        guard !self.appModel.isGatewayConnected else { return }
         guard self.connectingGatewayID == nil else { return }
         guard let candidate = self.autoCandidate() else { return }
 
@@ -95,6 +95,7 @@ private struct AutoDetectStep: View {
         }
         return nil
     }
+
 }
 
 private struct ManualEntryStep: View {
@@ -228,7 +229,7 @@ private struct ManualEntryStep: View {
     private func manualPortValue() -> Int? {
         let trimmed = self.manualPortText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        return Int(trimmed.filter(\.isNumber))
+        return Int(trimmed.filter { $0.isNumber })
     }
 
     private func resetManualForm() {
@@ -333,6 +334,7 @@ private func resetGatewayConnectionState(
 }
 
 @MainActor
+@ViewBuilder
 private func gatewayConnectionStatusSection(
     appModel: NodeAppModel,
     gatewayController: GatewayConnectionController,
@@ -371,8 +373,8 @@ private struct ConnectionStatusBox: View {
 
     static func defaultLines(
         appModel: NodeAppModel,
-        gatewayController: GatewayConnectionController) -> [String]
-    {
+        gatewayController: GatewayConnectionController
+    ) -> [String] {
         var lines: [String] = [
             "gateway: \(appModel.gatewayDisplayStatusText)",
             "discovery: \(gatewayController.discoveryStatusText)",

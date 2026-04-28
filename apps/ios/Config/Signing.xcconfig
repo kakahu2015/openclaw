@@ -1,14 +1,13 @@
 // Shared iOS signing defaults for local development + CI.
 #include "Version.xcconfig"
-
-OPENCLAW_IOS_DEFAULT_TEAM = Y5PE65HELJ
+OPENCLAW_IOS_DEFAULT_TEAM = 5C6T6Y2Y22
 OPENCLAW_IOS_SELECTED_TEAM = $(OPENCLAW_IOS_DEFAULT_TEAM)
 OPENCLAW_DEVELOPMENT_TEAM = $(OPENCLAW_IOS_SELECTED_TEAM)
 OPENCLAW_CODE_SIGN_STYLE = Automatic
-OPENCLAW_APP_BUNDLE_ID = ai.openclaw.client
-OPENCLAW_WATCH_APP_BUNDLE_ID = ai.openclaw.client.watchkitapp
-OPENCLAW_WATCH_EXTENSION_BUNDLE_ID = ai.openclaw.client.watchkitapp.extension
-OPENCLAW_ACTIVITY_WIDGET_BUNDLE_ID = ai.openclaw.client.activitywidget
+OPENCLAW_APP_BUNDLE_ID = org.kakahu.openclaw
+OPENCLAW_WATCH_APP_BUNDLE_ID = org.kakahu.openclaw.watchkitapp
+OPENCLAW_WATCH_EXTENSION_BUNDLE_ID = org.kakahu.openclaw.watchkitapp.extension
+OPENCLAW_ACTIVITY_WIDGET_BUNDLE_ID = org.kakahu.openclaw.activitywidget
 OPENCLAW_WATCH_APP_PROFILE =
 OPENCLAW_WATCH_EXTENSION_PROFILE =
 

@@ -1,3 +1,4 @@
+import Foundation
 import OpenClawChatUI
 import OpenClawKit
 import SwiftUI
@@ -10,38 +11,46 @@ struct ChatSheet: View {
 
     init(gateway: GatewayNodeSession, sessionKey: String, agentName: String? = nil, userAccent: Color? = nil) {
         let transport = IOSGatewayChatTransport(gateway: gateway)
+        let limit = Self.loadRetainedMessagesLimit()
         self._viewModel = State(
             initialValue: OpenClawChatViewModel(
                 sessionKey: sessionKey,
-                transport: transport))
+                transport: transport,
+                preferredSessionDisplayName: agentName,
+                maxRetainedMessages: limit))
         self.userAccent = userAccent
         self.agentName = agentName
     }
 
     var body: some View {
-        NavigationStack {
+        ZStack(alignment: .topTrailing) {
             OpenClawChatView(
                 viewModel: self.viewModel,
                 showsSessionSwitcher: true,
                 userAccent: self.userAccent)
-                .navigationTitle(self.chatTitle)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            self.dismiss()
-                        } label: {
-                            Image(systemName: "xmark")
-                        }
-                        .accessibilityLabel("Close")
-                    }
-                }
+
+            Button {
+                self.dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .padding(10)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .accessibilityLabel("Close")
+            .padding(.top, 12)
+            .padding(.trailing, 12)
         }
+        .ignoresSafeArea(edges: .top)
+        .execApprovalPromptDialog()
     }
 
-    private var chatTitle: String {
-        let trimmed = (self.agentName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return "Chat" }
-        return "Chat (\(trimmed))"
+    private static func loadRetainedMessagesLimit() -> Int {
+        let defaults = UserDefaults.standard
+        if let stored = defaults.object(
+            forKey: OpenClawChatViewModel.retainedMessagesLimitStorageKey) as? Int
+        {
+            return OpenClawChatViewModel.normalizeRetainedMessagesLimit(stored)
+        }
+        return OpenClawChatViewModel.defaultMaxRetainedMessages
     }
 }
