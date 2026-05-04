@@ -268,6 +268,7 @@ describe("bundled plugin package dependency checks", () => {
         "@matrix-org/matrix-sdk-crypto-wasm",
         { conflicts: [], pluginIds: ["matrix"], spec: "18.0.0" },
       ],
+      ["matrix-js-sdk", { conflicts: [], pluginIds: ["matrix"], spec: "41.4.0-rc.0" }],
     ]);
   }
 
@@ -280,6 +281,113 @@ describe("bundled plugin package dependency checks", () => {
     expect(packageNameFromSpecifier("./local")).toBeNull();
   });
 
+<<<<<<< HEAD
+=======
+  it("derives required root mirrors from built root dist imports", () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openclaw-root-mirror-"));
+
+    try {
+      const distDir = join(tempRoot, "dist");
+      mkdirSync(join(distDir, "extensions", "feishu"), { recursive: true });
+      writeFileSync(
+        join(distDir, "probe-Cz2PiFtC.js"),
+        `import("@larksuiteoapi/node-sdk");\nrequire("grammy");\n`,
+        "utf8",
+      );
+      writeFileSync(
+        join(distDir, "extensions", "feishu", "index.js"),
+        `import("@larksuiteoapi/node-sdk");\n`,
+        "utf8",
+      );
+      mkdirSync(join(distDir, "extensions", "feishu", "node_modules", "@larksuiteoapi"), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(distDir, "extensions", "feishu", "node_modules", "@larksuiteoapi", "node-sdk.js"),
+        `import("@larksuiteoapi/node-sdk");\n`,
+        "utf8",
+      );
+
+      const mirrors = collectRootDistBundledRuntimeMirrors({
+        bundledRuntimeDependencySpecs: makeBundledSpecs(),
+        distDir,
+      });
+
+      expect([...mirrors.keys()].toSorted((left, right) => left.localeCompare(right))).toEqual([
+        "@larksuiteoapi/node-sdk",
+      ]);
+      expect([...mirrors.get("@larksuiteoapi/node-sdk")!.importers]).toEqual(["probe-Cz2PiFtC.js"]);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("flags missing root mirrors for plugin deps imported by root dist", () => {
+    expect(
+      collectBundledPluginRootRuntimeMirrorErrors({
+        bundledRuntimeDependencySpecs: makeBundledSpecs(),
+        requiredRootMirrors: new Map([
+          [
+            "@larksuiteoapi/node-sdk",
+            {
+              importers: new Set(["probe-Cz2PiFtC.js"]),
+              pluginIds: ["feishu"],
+              spec: "^1.60.0",
+            },
+          ],
+        ]),
+        rootPackageJson: { dependencies: {} },
+      }),
+    ).toEqual([
+      "installed package root is missing mirrored bundled runtime dependency '@larksuiteoapi/node-sdk' for dist importers: probe-Cz2PiFtC.js. Add it to package.json dependencies/optionalDependencies or keep imports under dist/extensions/feishu/.",
+    ]);
+  });
+
+  it("flags missing root mirrors for matrix sdk imports from root dist", () => {
+    expect(
+      collectBundledPluginRootRuntimeMirrorErrors({
+        bundledRuntimeDependencySpecs: makeBundledSpecs(),
+        requiredRootMirrors: new Map([
+          [
+            "matrix-js-sdk",
+            {
+              importers: new Set(["sdk-C_a4AtkX.js"]),
+              pluginIds: ["matrix"],
+              spec: "41.4.0-rc.0",
+            },
+          ],
+        ]),
+        rootPackageJson: { dependencies: {} },
+      }),
+    ).toEqual([
+      "installed package root is missing mirrored bundled runtime dependency 'matrix-js-sdk' for dist importers: sdk-C_a4AtkX.js. Add it to package.json dependencies/optionalDependencies or keep imports under dist/extensions/matrix/.",
+    ]);
+  });
+
+  it("does not derive root mirrors for root chunks sourced from the owning plugin", () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openclaw-root-mirror-owned-"));
+
+    try {
+      const distDir = join(tempRoot, "dist");
+      mkdirSync(distDir, { recursive: true });
+      writeFileSync(
+        join(distDir, "probe-Cz2PiFtC.js"),
+        `//#region extensions/feishu/client.ts\nimport("@larksuiteoapi/node-sdk");\n`,
+        "utf8",
+      );
+
+      const mirrors = collectRootDistBundledRuntimeMirrors({
+        bundledRuntimeDependencySpecs: makeBundledSpecs(),
+        distDir,
+      });
+
+      expect([...mirrors.keys()]).toEqual([]);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+>>>>>>> 5620de0d9a (fix matrix runtime dependency mirror)
   it("does not require root deps for root chunks sourced from the owning installed plugin", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openclaw-root-owned-installed-"));
 
