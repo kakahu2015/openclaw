@@ -281,8 +281,6 @@ describe("bundled plugin package dependency checks", () => {
     expect(packageNameFromSpecifier("./local")).toBeNull();
   });
 
-<<<<<<< HEAD
-=======
   it("derives required root mirrors from built root dist imports", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openclaw-root-mirror-"));
 
@@ -387,7 +385,6 @@ describe("bundled plugin package dependency checks", () => {
     }
   });
 
->>>>>>> 5620de0d9a (fix matrix runtime dependency mirror)
   it("does not require root deps for root chunks sourced from the owning installed plugin", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openclaw-root-owned-installed-"));
 
